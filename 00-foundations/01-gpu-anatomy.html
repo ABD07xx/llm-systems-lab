@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GPU anatomy — LLM Systems Lab</title>
+<meta name="description" content="Lesson 0.1: why memory speed, not compute, usually limits how fast an LLM generates text.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,200..900;1,8..60,200..900&display=swap">
+<link rel="stylesheet" href="../assets/lab.css">
+<script src="../assets/lab.js"></script>
+<script src="../assets/data.js" defer></script>
+<script src="../assets/widgets.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to the lesson</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../index.html">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"/><path d="M9 2v3M12 2v3M15 2v3M9 19v3M12 19v3M15 19v3M2 9h3M2 12h3M2 15h3M19 9h3M19 12h3M19 15h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      LLM Systems Lab
+    </a>
+    <span class="topbar-spacer"></span>
+    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-controls="rail">Contents</button>
+    <button type="button" data-theme-toggle>Dark mode</button>
+  </div>
+</header>
+
+<div class="layout">
+
+  <nav class="rail" id="rail" aria-label="Course contents">
+    <h2>Phase 0: Foundations</h2>
+    <ol>
+      <li><a href="01-gpu-anatomy.html" aria-current="page"><span class="num">0.1</span>GPU anatomy</a></li>
+      <li><span class="planned"><span class="num">0.2</span>Inside a transformer</span></li>
+      <li><span class="planned"><span class="num">0.3</span>Memory math</span></li>
+      <li><span class="planned"><span class="num">0.4</span>How GPUs talk to each other</span></li>
+    </ol>
+    <h2>On this page</h2>
+    <ol data-spy>
+      <li><a href="#cpu-vs-gpu"><span class="num">1</span>CPU vs GPU</a></li>
+      <li><a href="#inside-the-gpu"><span class="num">2</span>Inside the GPU</a></li>
+      <li><a href="#memory-hierarchy"><span class="num">3</span>The memory hierarchy</a></li>
+      <li><a href="#two-numbers"><span class="num">4</span>The two numbers that matter</a></li>
+      <li><a href="#flops-per-byte"><span class="num">5</span>FLOPs per byte</a></li>
+      <li><a href="#worked-example"><span class="num">6</span>Worked example</a></li>
+      <li><a href="#batching"><span class="num">7</span>Batching</a></li>
+      <li><a href="#prefill"><span class="num">8</span>Prefill is the opposite</a></li>
+      <li><a href="#gpu-util"><span class="num">9</span>The "100%" trap</a></li>
+      <li><a href="#check-yourself"><span class="num">10</span>Check yourself</a></li>
+      <li><a href="#takeaways"><span class="num"></span>Key takeaways</a></li>
+      <li><a href="#glossary"><span class="num"></span>Glossary</a></li>
+      <li><a href="#sources"><span class="num"></span>Sources</a></li>
+    </ol>
+  </nav>
+
+  <main id="content" class="lesson">
+
+    <p class="crumbs"><a href="../index.html">Course</a> / Phase 0: Foundations / Lesson 0.1</p>
+    <h1>GPU anatomy</h1>
+    <p class="lead">Why does memory speed, not raw compute, usually limit how fast an LLM writes?</p>
+    <dl class="meta">
+      <div><dt>Reading time</dt><dd>about 30 minutes</dd></div>
+      <div><dt>You need</dt><dd>nothing but arithmetic</dd></div>
+      <div><dt>Running example</dt><dd>Qwen3-8B on five NVIDIA GPUs</dd></div>
+    </dl>
+
+    <p>By the end of this lesson you will be able to take any GPU's spec sheet and any model's size, and work out — on paper — the fastest that model could possibly generate text on that GPU. You will also see why serving 64 users at once takes almost the same GPU time as serving one, which is the idea every LLM serving engine is built on.</p>
+
+    <p><strong>Make a guess before you look at the figure below.</strong> When a GPU generates one token of text, what share of its time goes on actual arithmetic? Half? A tenth?</p>
+
+    <figure class="panel wide" data-widget="token-clock" id="token-clock" aria-labelledby="tc-title">
+      <p class="panel-title" id="tc-title">One token, two clocks</p>
+      <p class="panel-sub">How long a GPU spends <em>moving</em> the model's weights versus <em>doing the math</em>, to generate one token for one user.</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>GPU</legend>
+          <div class="chips">
+            <input type="radio" name="tc-gpu" id="tc-gpu-l4" value="l4"><label for="tc-gpu-l4">L4</label>
+            <input type="radio" name="tc-gpu" id="tc-gpu-a30" value="a30" checked><label for="tc-gpu-a30">A30</label>
+            <input type="radio" name="tc-gpu" id="tc-gpu-a100" value="a100"><label for="tc-gpu-a100">A100 80GB</label>
+            <input type="radio" name="tc-gpu" id="tc-gpu-h100" value="h100"><label for="tc-gpu-h100">H100 SXM</label>
+            <input type="radio" name="tc-gpu" id="tc-gpu-h200" value="h200"><label for="tc-gpu-h200">H200</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Model</legend>
+          <div class="chips">
+            <input type="radio" name="tc-model" id="tc-model-8b" value="qwen3-8b" checked><label for="tc-model-8b">Qwen3-8B</label>
+            <input type="radio" name="tc-model" id="tc-model-32b" value="qwen3-32b"><label for="tc-model-32b">Qwen3-32B</label>
+          </div>
+        </fieldset>
+      </div>
+      <div data-out="fits">
+        <div class="bars">
+          <div class="bar-row">
+            <span class="bar-label"><span class="key-swatch mem"></span>Reading the weights from memory</span>
+            <div class="track"><div class="bar mem" data-bar="mem" style="width:100%"></div></div>
+            <span class="bar-value" data-val="mem">16.2 ms</span>
+          </div>
+          <div class="bar-row">
+            <span class="bar-label"><span class="key-swatch cmp"></span>Doing the math</span>
+            <div class="track"><div class="bar cmp" data-bar="cmp" style="width:0.565%"></div></div>
+            <span class="bar-value" data-val="cmp">0.092 ms</span>
+          </div>
+        </div>
+        <p class="widget-verdict" data-out="verdict">Reading takes 177× longer than the math, so the tensor cores are busy only 0.6% of the time. Fastest possible speed for one user: <strong>~62 tokens/s</strong>. The weights fill 16.4 of its 24 GB.</p>
+      </div>
+      <p class="widget-warning" data-out="nofit" hidden></p>
+      <p class="widget-note">Both bars share one scale. These are upper limits: they assume the GPU reads at 100% of its rated bandwidth, and they ignore the KV cache.</p>
+    </figure>
+
+    <p>That sliver is not a drawing mistake. The rest of this lesson explains where it comes from.</p>
+
+    <!-- ============================================================ 1 -->
+    <h2 id="cpu-vs-gpu"><span class="pad">1</span>CPU vs GPU</h2>
+
+    <p>A <strong>CPU</strong> has a few powerful cores — typically 8 to 64. Each one is very good at complicated, step-by-step work full of decisions: "if this, then that".</p>
+
+    <p>A <strong>GPU</strong> has thousands of much simpler arithmetic units. They are poor at decisions but excellent at doing <em>the same operation on huge amounts of data at once</em>.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: marking exam papers</p>
+      <p>You have 10,000 exam papers, each with one simple sum to check. One brilliant professor checks a paper per second: that takes nearly three hours. A hall of 5,000 students, each able to check only simple sums, takes two papers each and finishes in two seconds.</p>
+      <p>For one difficult essay you would want the professor. For ten thousand simple checks you want the hall. The professor is a CPU core; the hall is a GPU.</p>
+    </aside>
+
+    <p>Three words before going further:</p>
+    <ul>
+      <li>A <strong>token</strong> is the unit of text an LLM reads and writes — a word, a piece of a word, or a punctuation mark. A long word like <em>unbelievable</em> may be split into a few pieces. A model generates its answer <strong>one token at a time</strong>.</li>
+      <li>A model's <strong>parameters</strong>, also called <strong>weights</strong>, are the numbers it learned during training. An "8B" model has about 8 billion of them, organised as large grids of numbers called matrices.</li>
+      <li>To process a token, the model multiplies that token's numbers by its weight matrices, layer after layer.</li>
+    </ul>
+
+    <p>So running an LLM is almost entirely <strong>matrix multiplication</strong>: enormous grids of multiply-and-add operations, all independent of each other. That is exactly the work a GPU is built for.</p>
+
+    <p>The GPU does not run your program by itself. Your Python code runs on the CPU and tells the GPU "run this function on this data". A function that runs on the GPU is called a <span class="term" title="A function that runs on the GPU, launched by the CPU.">kernel</span>. Generating one token means launching hundreds of kernels in a row: multiply, normalise, multiply again, and so on.</p>
+
+    <!-- ============================================================ 2 -->
+    <h2 id="inside-the-gpu"><span class="pad">2</span>Inside the GPU</h2>
+
+    <figure class="panel wide chip-diagram" aria-label="Diagram: a GPU chip made of many SMs and a shared L2 cache, connected by the memory bus to GPU memory.">
+      <div class="die">
+        <p class="die-label">GPU chip</p>
+        <div class="sm-grid" aria-hidden="true">
+          <span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span>
+          <span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span>
+          <span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span><span>SM</span>
+        </div>
+        <p class="die-note">Dozens to over a hundred SMs, all working at the same time</p>
+        <div class="l2">L2 cache: tens of MB, shared by every SM</div>
+      </div>
+      <div class="bus"><span class="bus-traces" aria-hidden="true"></span><span class="bus-label">Memory bus. How fast data crosses it is the <strong>memory bandwidth</strong>.</span></div>
+      <div class="hbm">
+        <strong>GPU memory</strong> (HBM or GDDR, often called "VRAM"): 24–141 GB on the GPUs in this course.
+        <span>The model's weights and the KV cache live here.</span>
+      </div>
+    </figure>
+
+    <p>The building block of an NVIDIA GPU is the <strong>SM</strong> (<em>Streaming Multiprocessor</em>). Each SM contains:</p>
+    <ul>
+      <li><strong>CUDA cores</strong> — general-purpose arithmetic units, each doing simple operations such as one multiply-add at a time.</li>
+      <li><strong><span class="term" title="Units inside each SM that multiply small blocks of matrices in a single step. Almost all LLM math runs on them.">Tensor cores</span></strong> — specialised units that multiply small <em>blocks</em> of matrices in a single step. Almost all of an LLM's math runs on tensor cores, which is why a GPU's "tensor" performance figure is many times larger than its plain one.</li>
+      <li><strong>Registers and shared memory</strong> — tiny, extremely fast storage right next to the arithmetic units, holding the numbers being worked on right now.</li>
+    </ul>
+
+    <p>A kernel runs as thousands of lightweight <strong>threads</strong> spread across all the SMs. Threads are grouped into bundles of 32 called <strong>warps</strong>, which execute the same instruction together. You will not program at this level in this course — the libraries do it — but these words appear in profiling tools, so it helps to recognise them.</p>
+
+    <p>The <span class="term" title="The model's stored memory of the conversation so far. It grows with every token and lives in GPU memory.">KV cache</span> in the diagram is the model's stored memory of the conversation so far. It appears in Section 7 and gets a full lesson of its own (0.3).</p>
+
+    <!-- ============================================================ 3 -->
+    <h2 id="memory-hierarchy"><span class="pad">3</span>The memory hierarchy: the further away, the slower</h2>
+
+    <figure class="panel wide" aria-labelledby="mh-title">
+      <p class="panel-title" id="mh-title">Where data lives, from closest to the math to furthest away</p>
+      <p class="panel-sub">Each step down holds far more, and is far slower to reach.</p>
+      <ol class="hierarchy">
+        <li style="--depth:0"><span class="lvl">Registers and shared memory<small>inside each SM</small></span><span class="size">Kilobytes</span><span class="speed">Fastest. The numbers being multiplied this instant.</span></li>
+        <li style="--depth:1"><span class="lvl">L2 cache<small>shared by all SMs</small></span><span class="size">Tens of MB</span><span class="speed">Very fast. Recently used data.</span></li>
+        <li style="--depth:2" class="is-key"><span class="lvl">GPU memory<small>HBM or GDDR</small></span><span class="size">24–141 GB</span><span class="speed">0.3–4.8 TB/s. Model weights and KV cache.</span></li>
+        <li style="--depth:3"><span class="lvl">CPU memory<small>reached over PCIe</small></span><span class="size">Hundreds of GB</span><span class="speed">About 32 GB/s each way (PCIe Gen4). Data being loaded.</span></li>
+        <li style="--depth:4"><span class="lvl">Disk or network</span><span class="size">Terabytes</span><span class="speed">Slower still. Model files before loading.</span></li>
+      </ol>
+      <figcaption>NVIDIA lists PCIe Gen4 as "64 GB/s". That is both directions added together, so about 32 GB/s in each direction.</figcaption>
+    </figure>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a restaurant kitchen</p>
+      <p>The <strong>chopping board</strong> holds what the chef is cutting right now (registers). The <strong>counter</strong> holds what is needed in the next minute (shared memory). The <strong>fridge</strong> holds today's ingredients (L2 cache). The <strong>warehouse across town</strong> holds everything (GPU memory) — but every trip takes time. Ordering from <strong>another city</strong> is slower again (CPU memory over PCIe).</p>
+      <p>An LLM's ingredients — its weights — are far too big for the fridge. So every dish means a trip to the warehouse.</p>
+    </aside>
+
+    <p>Here is the key fact. An 8-billion-parameter model's weights take about <strong>16 GB</strong>. The L2 cache holds only <strong>tens of megabytes</strong> — hundreds of times too small. So the weights cannot stay close to the arithmetic units.</p>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Key idea</p>
+      <p>Every time the model produces a token, its weights must stream from GPU memory, across the memory bus, into the SMs. How fast that pipe is — the <span class="term" title="Bytes per second that can move between GPU memory and the SMs.">memory bandwidth</span> — decides almost everything about generation speed.</p>
+    </aside>
+
+    <!-- ============================================================ 4 -->
+    <h2 id="two-numbers"><span class="pad">4</span>The two numbers that matter</h2>
+
+    <p>Ignore most of a GPU spec sheet. For LLMs, two numbers matter:</p>
+    <ol>
+      <li><strong>Compute</strong> — how many floating-point operations per second the tensor cores can do. One <strong>FLOP</strong> is one multiply or one add. <strong>TFLOPS</strong> means trillions of FLOPs per second.</li>
+      <li><strong>Memory bandwidth</strong> — how many bytes per second can move between GPU memory and the SMs, in GB/s or TB/s.</li>
+    </ol>
+
+    <p>And one fact about the numbers themselves. Every weight is stored in a <strong>number format</strong>:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Format</th><th class="n">Bytes per number</th><th>Used for</th></tr></thead>
+        <tbody>
+          <tr><td>FP32</td><td class="n">4</td><td>Training bookkeeping; rarely for inference</td></tr>
+          <tr class="highlight"><td><strong>BF16</strong></td><td class="n"><strong>2</strong></td><td><strong>The standard format for LLM weights</strong></td></tr>
+          <tr><td>FP8</td><td class="n">1</td><td>Newer GPUs (L4, H100, H200); halves memory and traffic</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>So a model's size in bytes is roughly <strong>parameters × bytes per parameter</strong>. Qwen3-8B has 8.2 billion parameters, so in BF16 it takes 8.2 × 2 = <strong>16.4 GB</strong>.</p>
+
+    <h3>The GPUs in this course</h3>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>GPU</th><th class="n">Memory</th><th class="n">Bandwidth</th><th class="n">BF16 compute (dense)</th><th class="n">FP8 compute (dense)</th></tr></thead>
+        <tbody>
+          <tr><td>L4</td><td class="n">24 GB</td><td class="n">300 GB/s</td><td class="n">121 TFLOPS †</td><td class="n">242 TFLOPS †</td></tr>
+          <tr class="highlight"><td>A30</td><td class="n">24 GB HBM2</td><td class="n">933 GB/s</td><td class="n">165 TFLOPS</td><td class="n">not supported</td></tr>
+          <tr><td>A100 80GB (SXM)</td><td class="n">80 GB HBM2e</td><td class="n">2,039 GB/s</td><td class="n">312 TFLOPS</td><td class="n">not supported</td></tr>
+          <tr><td>H100 SXM</td><td class="n">80 GB</td><td class="n">3,350 GB/s</td><td class="n">~989 TFLOPS †</td><td class="n">~1,979 TFLOPS †</td></tr>
+          <tr><td>H200</td><td class="n">141 GB HBM3e</td><td class="n">4,800 GB/s</td><td class="n">~989 TFLOPS †</td><td class="n">~1,979 TFLOPS †</td></tr>
+        </tbody>
+        <caption>Source: NVIDIA product pages, read 2026-12-08. The A30 is highlighted because the worked examples use it. † Derived: see the warning below.</caption>
+      </table>
+    </div>
+
+    <aside class="callout trap">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l8 14H2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 8v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.3" r="1.1" fill="currentColor"/></svg>Spec-sheet trap: dense vs sparse</p>
+      <p>NVIDIA often advertises tensor performance "with sparsity". That figure is twice as high, and it only applies to models whose weights have been pruned into a special pattern — ordinary LLMs have not. It is a bit like quoting a car's top speed measured downhill with a tailwind.</p>
+      <p>For the L4, H100 and H200, NVIDIA's pages print <em>only</em> the sparse figures. The numbers marked † are those halved; the L4 page states this rule itself: <em>"Specifications are one-half lower without sparsity."</em> Always compare dense numbers.</p>
+    </aside>
+
+    <p>Notice that the GPU with the most compute is not always the one with the most bandwidth. Keep both columns in mind.</p>
+
+    <!-- ============================================================ 5 -->
+    <h2 id="flops-per-byte"><span class="pad">5</span>FLOPs per byte: which number will limit you?</h2>
+
+    <p>Divide a GPU's compute by its bandwidth. The result is how many operations it can do <strong>in the time it takes to read one byte</strong> from memory:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>GPU</th><th class="n">FLOPs it can do per byte it reads</th></tr></thead>
+        <tbody>
+          <tr><td>L4</td><td class="n">403</td></tr>
+          <tr class="highlight"><td>A30</td><td class="n">177</td></tr>
+          <tr><td>A100 80GB</td><td class="n">153</td></tr>
+          <tr><td>H100 SXM</td><td class="n">295</td></tr>
+          <tr><td>H200</td><td class="n">206</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Now look at the work instead of the hardware. Every task has an <span class="term" title="How many FLOPs a task performs for each byte it reads from memory.">arithmetic intensity</span>: how many FLOPs it performs for each byte it reads.</p>
+    <ul>
+      <li>If a task's intensity is <strong>below</strong> the GPU's number, the arithmetic units finish early and wait for data. The task is <strong>memory-bound</strong>: more compute will not help; only more bandwidth will.</li>
+      <li>If it is <strong>above</strong>, data arrives faster than it can be processed. The task is <strong>compute-bound</strong>.</li>
+    </ul>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a factory and its conveyor belt</p>
+      <p>An A30 is like a factory whose machines can do 177 operations in the time the conveyor belt delivers one part. If each part needs only one operation, the machines stand idle most of the time. To keep them busy, each part has to need about 177 operations — or you need a faster belt.</p>
+    </aside>
+
+    <p>This picture is called the <strong>roofline model</strong>. The point where the two roofs meet is the <span class="term" title="The arithmetic intensity at which a GPU switches from memory-bound to compute-bound: compute divided by bandwidth.">ridge point</span> — the numbers in the table above.</p>
+
+    <figure class="panel wide">
+      <p class="panel-title">The roofline for an A30</p>
+      <p class="panel-sub">Left of the ridge, speed is set by memory. Right of it, by compute. Both axes are logarithmic.</p>
+<svg class="roofline" viewBox="0 0 720 400" role="img" aria-labelledby="rf-title rf-desc">
+<title id="rf-title">Roofline for the NVIDIA A30</title>
+<desc id="rf-desc">Achievable compute rises with arithmetic intensity until the ridge point at 177 FLOPs per byte, then stays flat at 165 TFLOPS. Decode for one user sits at intensity 1 and reaches about 0.93 TFLOPS. Decode for 64 users sits at 64 and reaches about 60 TFLOPS. Prefill of a 2,000-token prompt sits at about 2,000 and reaches the 165 TFLOPS roof.</desc>
+<rect class="rf-region-mem" x="72" y="20" width="395.0" height="320"/>
+<rect class="rf-region-cmp" x="467.0" y="20" width="225.0" height="320"/>
+<line class="rf-grid" x1="118.7" y1="20" x2="118.7" y2="340"/>
+<text class="rf-tick" x="118.7" y="360" text-anchor="middle">1</text>
+<line class="rf-grid" x1="273.7" y1="20" x2="273.7" y2="340"/>
+<text class="rf-tick" x="273.7" y="360" text-anchor="middle">10</text>
+<line class="rf-grid" x1="428.7" y1="20" x2="428.7" y2="340"/>
+<text class="rf-tick" x="428.7" y="360" text-anchor="middle">100</text>
+<line class="rf-grid" x1="583.7" y1="20" x2="583.7" y2="340"/>
+<text class="rf-tick" x="583.7" y="360" text-anchor="middle">1,000</text>
+<line class="rf-grid" x1="72" y1="340.0" x2="692" y2="340.0"/>
+<text class="rf-tick" x="62" y="344.0" text-anchor="end">0.1</text>
+<line class="rf-grid" x1="72" y1="260.0" x2="692" y2="260.0"/>
+<text class="rf-tick" x="62" y="264.0" text-anchor="end">1</text>
+<line class="rf-grid" x1="72" y1="180.0" x2="692" y2="180.0"/>
+<text class="rf-tick" x="62" y="184.0" text-anchor="end">10</text>
+<line class="rf-grid" x1="72" y1="100.0" x2="692" y2="100.0"/>
+<text class="rf-tick" x="62" y="104.0" text-anchor="end">100</text>
+<line class="rf-grid" x1="72" y1="20.0" x2="692" y2="20.0"/>
+<text class="rf-tick" x="62" y="24.0" text-anchor="end">1,000</text>
+<line class="rf-axis" x1="72" y1="340" x2="692" y2="340"/>
+<line class="rf-axis" x1="72" y1="20" x2="72" y2="340"/>
+<text class="rf-axis-label" x="382.0" y="386" text-anchor="middle">Arithmetic intensity (FLOPs per byte read)</text>
+<text class="rf-axis-label" transform="translate(18 180.0) rotate(-90)" text-anchor="middle">Achievable TFLOPS</text>
+<text class="rf-region-label" x="84" y="42">Memory-bound</text>
+<text class="rf-region-label" x="479.0" y="230">Compute-bound</text>
+<line class="rf-ridge" x1="467.0" y1="20" x2="467.0" y2="340"/>
+<text class="rf-note" x="459.0" y="328" text-anchor="end">Ridge point: 177</text>
+<path class="rf-roof" d="M72.0,286.5 L467.0,82.6 L692.0,82.6"/>
+<text class="rf-note" x="688.0" y="72.6" text-anchor="end">Peak compute: 165 TFLOPS</text>
+<text class="rf-note" x="192.6" y="210.2" transform="rotate(-27.3 192.6 210.2)">933 GB/s × intensity</text>
+<circle class="rf-mem" cx="118.7" cy="262.4" r="6"/>
+<text class="rf-label" x="130.7" y="280.4" text-anchor="start">Decode, 1 user</text>
+<text class="rf-value" x="130.7" y="296.4" text-anchor="start">0.93 TFLOPS</text>
+<circle class="rf-mem" cx="398.6" cy="117.9" r="6"/>
+<text class="rf-label" x="410.6" y="135.9" text-anchor="start">Decode, 64 users</text>
+<text class="rf-value" x="410.6" y="151.9" text-anchor="start">60 TFLOPS</text>
+<circle class="rf-cmp" cx="630.3" cy="82.6" r="6"/>
+<text class="rf-label" x="618.3" y="106.6" text-anchor="end">Prefill, 2,000 tokens</text>
+<text class="rf-value" x="618.3" y="122.6" text-anchor="end">165 TFLOPS</text>
+</svg>
+      <figcaption>Blue points are memory-bound, the orange point is compute-bound. Sections 6 to 8 explain where each point comes from. Ignores KV cache reads.</figcaption>
+      <details class="figure-data">
+        <summary>Show the numbers</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Task on an A30</th><th class="n">Intensity (FLOPs/byte)</th><th class="n">Achievable</th><th>Limited by</th></tr></thead>
+            <tbody>
+              <tr><td>Decode, 1 user</td><td class="n">1</td><td class="n">0.93 TFLOPS</td><td>Memory</td></tr>
+              <tr><td>Decode, 64 users</td><td class="n">64</td><td class="n">60 TFLOPS</td><td>Memory</td></tr>
+              <tr><td>Prefill, 2,000-token prompt</td><td class="n">≈ 2,000</td><td class="n">165 TFLOPS</td><td>Compute</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </figure>
+
+    <!-- ============================================================ 6 -->
+    <h2 id="worked-example"><span class="pad">6</span>Worked example: one user, Qwen3-8B, on an A30</h2>
+
+    <p>When a model generates one token, the token's numbers are multiplied by almost every weight matrix in the model, once. Each weight takes part in one multiply and one add: <strong>2 FLOPs per weight</strong>.</p>
+
+    <p>Which weights are read? All of them except the <strong>input embedding table</strong> — a lookup table with one row for every token in the model's vocabulary (151,936 rows of 4,096 numbers), of which only one row is needed per token. That leaves about <strong>7.57 billion parameters, or 15.1 GB</strong>, to read for every token.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th>Amount</th><th>Time on an A30</th></tr></thead>
+        <tbody>
+          <tr><td>Data to read</td><td>15.1 GB</td><td>15.1 GB ÷ 933 GB/s = <strong>16.2 ms</strong></td></tr>
+          <tr><td>Math to do</td><td>2 × 7.57 billion = 15.1 GFLOP</td><td>15.1 GFLOP ÷ 165 TFLOPS = <strong>0.092 ms</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The A30 spends <strong>16.2 ms moving data</strong> and <strong>0.092 ms doing math</strong>. Its tensor cores are idle more than 99% of the time, waiting for weights to arrive.</p>
+
+    <p>Check this against Section 5. The task does 15.1 GFLOP for 15.1 GB read — an intensity of <strong>1 FLOP per byte</strong>. The A30 could handle 177. So generating text for one user uses well under 1% of the GPU's compute. <strong>It is completely memory-bound.</strong></p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: the chef and the delivery van</p>
+      <p>Scale the A30's numbers to human size. A chef can cook a dish in <strong>1 second</strong>, but its ingredients arrive by van from the warehouse, and every delivery takes about <strong>3 minutes</strong> (177 times longer). Hiring a faster chef changes nothing. Only a faster van — more bandwidth — makes dinner come sooner.</p>
+    </aside>
+
+    <p>The fastest this can possibly go is one token every 16.2 ms: a <strong>ceiling of about 62 tokens per second</strong>.</p>
+
+    <h3>The same model on every GPU in the course</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>GPU</th><th class="n">Time to read 15.1 GB</th><th class="n">Ceiling for one user</th></tr></thead>
+        <tbody>
+          <tr><td>L4</td><td class="n">50.5 ms</td><td class="n">~20 tokens/s</td></tr>
+          <tr class="highlight"><td>A30</td><td class="n">16.2 ms</td><td class="n">~62 tokens/s</td></tr>
+          <tr><td>A100 80GB</td><td class="n">7.4 ms</td><td class="n">~135 tokens/s</td></tr>
+          <tr><td>H100 SXM</td><td class="n">4.5 ms</td><td class="n">~221 tokens/s</td></tr>
+          <tr><td>H200</td><td class="n">3.2 ms</td><td class="n">~317 tokens/s</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The ranking follows <strong>bandwidth</strong>, not compute. The H200 beats the H100 by about 40% even though NVIDIA lists the same compute for both, purely because its memory is faster. Try it in the <a href="#token-clock">figure at the top</a>: switch GPUs and watch the ceiling move with bandwidth.</p>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Why "ceiling"?</p>
+      <p>These numbers assume the GPU reads at 100% of its rated bandwidth and does nothing else. Real kernels never quite reach peak bandwidth, every step has some fixed overhead, and the model must also read its KV cache, which grows as the conversation gets longer. Real speeds will be lower. In Phase 1 we measure exactly how much lower, and why.</p>
+    </aside>
+
+    <!-- ============================================================ 7 -->
+    <h2 id="batching"><span class="pad">7</span>Batching: many users share one read</h2>
+
+    <p>Now suppose 64 users are each waiting for their next token. The GPU can serve them all in one step: it reads each weight <strong>once</strong> and uses it <strong>64 times</strong>, once per user. Requests processed together like this are called a <span class="term" title="A group of requests the GPU processes together in one step.">batch</span>.</p>
+
+    <p>The data to read stays about the same. The math grows 64 times. And as Section 6 showed, the math took almost no time.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>The van again</p>
+      <p>If 64 customers order from the same menu, one delivery of ingredients covers all 64 plates. The van still takes 3 minutes; the chef now cooks for about a minute instead of a second. The kitchen serves 64 times as many plates per delivery — yet each customer still gets one plate per delivery, so nobody's own meal arrives any faster.</p>
+    </aside>
+
+    <figure class="panel wide" data-widget="batch-explorer" data-model="qwen3-8b" id="batch-explorer" aria-labelledby="be-title">
+      <p class="panel-title" id="be-title">Batching explorer: Qwen3-8B</p>
+      <p class="panel-sub">Drag the slider to add users. The weights are read once per step, however many users share it.</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>GPU</legend>
+          <div class="chips">
+            <input type="radio" name="be-gpu" id="be-gpu-l4" value="l4"><label for="be-gpu-l4">L4</label>
+            <input type="radio" name="be-gpu" id="be-gpu-a30" value="a30" checked><label for="be-gpu-a30">A30</label>
+            <input type="radio" name="be-gpu" id="be-gpu-a100" value="a100"><label for="be-gpu-a100">A100 80GB</label>
+            <input type="radio" name="be-gpu" id="be-gpu-h100" value="h100"><label for="be-gpu-h100">H100 SXM</label>
+            <input type="radio" name="be-gpu" id="be-gpu-h200" value="h200"><label for="be-gpu-h200">H200</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="control" style="margin-bottom:22px">
+        <label for="be-users">Users in the batch</label>
+        <div class="slider-row">
+          <input type="range" id="be-users" min="0" max="90" step="1" value="60" aria-valuetext="64 users">
+          <span class="slider-value" data-val="users">64 users</span>
+        </div>
+      </div>
+      <div class="bars">
+        <div class="bar-row">
+          <span class="bar-label"><span class="key-swatch mem"></span>Reading the weights (once per step)</span>
+          <div class="track"><div class="bar mem" data-bar="mem" style="width:34.541%"></div></div>
+          <span class="bar-value" data-val="mem">16.2 ms</span>
+        </div>
+        <div class="bar-row">
+          <span class="bar-label"><span class="key-swatch cmp"></span>Doing the math (grows with users)</span>
+          <div class="track"><div class="bar cmp" data-bar="cmp" style="width:12.5%"></div></div>
+          <span class="bar-value" data-val="cmp">5.9 ms</span>
+        </div>
+      </div>
+      <dl class="stats">
+        <div class="stat"><dt>Time per step</dt><dd data-val="step">16.2 ms</dd></div>
+        <div class="stat"><dt>Total throughput</dt><dd><span data-val="total">~3,950</span> <small>tokens/s</small></dd></div>
+        <div class="stat"><dt>Each user gets</dt><dd><span data-val="each">~62</span> <small>tokens/s</small></dd></div>
+        <div class="stat"><dt>Limited by</dt><dd data-val="limit">Memory</dd></div>
+      </dl>
+      <p class="widget-note"><span data-val="ridge">On the A30, the math catches up with memory at about 177 users.</span> Ignores KV cache reads and memory capacity, both of which lower these numbers in practice (Lesson 0.3).</p>
+    </figure>
+
+    <p>The same numbers for the A30, at a few batch sizes:</p>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th class="n">Users in the batch</th><th class="n">Read time</th><th class="n">Math time</th><th class="n">Step time</th><th class="n">Total tokens/s</th><th>Limited by</th></tr></thead>
+        <tbody>
+          <tr><td class="n">1</td><td class="n">16.2 ms</td><td class="n">0.092 ms</td><td class="n">16.2 ms</td><td class="n">~62</td><td>Memory</td></tr>
+          <tr><td class="n">8</td><td class="n">16.2 ms</td><td class="n">0.73 ms</td><td class="n">16.2 ms</td><td class="n">~493</td><td>Memory</td></tr>
+          <tr><td class="n">64</td><td class="n">16.2 ms</td><td class="n">5.9 ms</td><td class="n">16.2 ms</td><td class="n">~3,950</td><td>Memory</td></tr>
+          <tr class="highlight"><td class="n">177</td><td class="n">16.2 ms</td><td class="n">16.2 ms</td><td class="n">16.2 ms</td><td class="n">~10,900</td><td>The ridge point</td></tr>
+          <tr><td class="n">256</td><td class="n">16.2 ms</td><td class="n">23.5 ms</td><td class="n">23.5 ms</td><td class="n">~10,900</td><td>Compute</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Key idea</p>
+      <p>Total throughput grows almost in proportion to the number of users, with no extra time per step, until the batch reaches the ridge point. This is <em>the</em> idea behind every LLM serving engine, including vLLM (Phase 4).</p>
+    </aside>
+
+    <p>Three things to notice:</p>
+    <ol>
+      <li><strong>Each user's own speed does not improve.</strong> Every user still gets one token per step, so each still sees at most ~62 tokens/s. Batching raises total throughput, not individual speed. Past the ridge point, each user actually gets slower: at 256 users a step takes 23.5 ms, about 43 tokens/s each.</li>
+      <li><strong>The KV cache eats into the gain.</strong> Each user has their own KV cache, which must also be read every step — like each customer's own side order arriving on the van. With many users and long conversations those reads grow until they rival the weights, so in practice the line bends well before the ridge point.</li>
+      <li><strong>Memory capacity caps the batch.</strong> Every user's KV cache must <em>fit</em> in GPU memory. On a 24 GB A30 already holding 16.4 GB of weights, there is not room for 177 users with long conversations. Lesson 0.3 does this math.</li>
+    </ol>
+
+    <!-- ============================================================ 8 -->
+    <h2 id="prefill"><span class="pad">8</span>Prefill is the opposite</h2>
+
+    <p>Before it can generate anything, the model must read the user's prompt. This step is called <span class="term" title="Processing the whole prompt at once, before the first output token. Compute-bound.">prefill</span>. Unlike generation, all the prompt's tokens are known up front, so they go through the model <strong>at the same time</strong>.</p>
+
+    <p>For a 2,000-token prompt, each weight is read once and used 2,000 times. The intensity is around <strong>2,000 FLOPs per byte</strong>, far above every GPU's ridge point. <strong>Prefill is compute-bound.</strong></p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>You have seen both phases</p>
+      <p>Paste a long document into a chatbot and ask about it. The <strong>pause before the first word appears</strong> is mostly prefill — the GPU working through your whole document at once. The <strong>speed at which the answer then streams out</strong>, word by word, is decode. A longer document makes the pause longer; it barely changes the streaming speed.</p>
+      <p>In kitchen terms, prefill is a catering order for 2,000 plates: the ingredients arrive once, then the chef is busy for a long time. Now the chef is the bottleneck, not the van.</p>
+    </aside>
+
+    <p>For Qwen3-8B and a 2,000-token prompt, the math is 2 FLOPs × 6.95 billion layer weights × 2,000 tokens ≈ <strong>27.8 TFLOP</strong>. (The final output layer is only needed for the <em>last</em> prompt token, because that is where the first new token comes from, so it adds almost nothing here. This counts matrix math only.)</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>GPU</th><th class="n">Math: 27.8 TFLOP ÷ compute</th><th class="n">Reading the weights</th></tr></thead>
+        <tbody>
+          <tr class="highlight"><td>A30</td><td class="n"><strong>168 ms</strong></td><td class="n">16 ms</td></tr>
+          <tr><td>H100 SXM</td><td class="n"><strong>28 ms</strong></td><td class="n">4.5 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>So the two phases of every request are limited by different parts of the GPU:</p>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Phase</th><th>What happens</th><th>Intensity</th><th>Limited by</th><th>Shows up as</th></tr></thead>
+        <tbody>
+          <tr><td><strong>Prefill</strong></td><td>Read the whole prompt at once</td><td>High (≈ prompt length)</td><td><strong>Compute</strong></td><td>Time to first token (TTFT)</td></tr>
+          <tr><td><strong><span class="term" title="Generating output one token at a time. Memory-bound.">Decode</span></strong></td><td>Generate one token at a time</td><td>Low (≈ number of users)</td><td><strong>Memory bandwidth</strong></td><td>Time per output token (TPOT)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>This split explains a lot of real-world behaviour. Moving from an A30 to an H100, both phases get faster, but by different amounts: prefill by about 6× (the compute ratio), single-user decode by about 3.6× (the bandwidth ratio). Attention also adds math that grows with the prompt length <em>squared</em> — Lesson 0.2 shows why.</p>
+
+    <!-- ============================================================ 9 -->
+    <h2 id="gpu-util"><span class="pad">9</span>A trap: "GPU utilisation: 100%"</h2>
+
+    <aside class="callout trap">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l8 14H2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 8v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.3" r="1.1" fill="currentColor"/></svg>What the number really means</p>
+      <p>The <code>nvidia-smi</code> tool shows a <strong>GPU-Util</strong> percentage. It does not mean "how busy the arithmetic units are". NVIDIA defines it as the <em>"percent of time over the past sample period during which one or more kernels was executing on the GPU."</em></p>
+      <p>It is like a shop whose lights are on all day: the "open" sign says 100%, but the cashier may have served customers for only a few minutes.</p>
+    </aside>
+
+    <p>So during single-user decode we expect GPU-Util to read close to 100% — kernels run back to back — even though, as Section 6 showed, the tensor cores should be idle more than 99% of the time, waiting on memory. That is a prediction; we check it in Phase 4.</p>
+
+    <p>To see what the GPU is really doing you need deeper counters. NVIDIA's <strong>DCGM</strong> tool reports, among others, <em>SM activity</em>, <em>tensor-core activity</em> and <em>memory-bandwidth utilisation</em>. We use them in Phase 4.</p>
+
+    <!-- ============================================================ 10 -->
+    <h2 id="check-yourself"><span class="pad">10</span>Check yourself</h2>
+
+    <p>Predict first, then open the answer.</p>
+
+    <div class="question">
+      <p><strong>Q1.</strong> What is the single-user ceiling for Qwen3-8B on an H200 (4,800 GB/s)?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>15.1 GB ÷ 4,800 GB/s = 3.2 ms per token, so about <strong>317 tokens/s</strong>.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q2.</strong> The same model stored in FP8 (1 byte per weight) on an H100. What is the new ceiling?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Half the bytes: about 7.6 GB ÷ 3,350 GB/s = 2.26 ms, so about <strong>442 tokens/s</strong> — roughly twice as fast. This is a big reason lower-precision formats speed up generation. (Simplified: real FP8 models keep a few parts in BF16.)</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q3.</strong> For one user, which generates faster: an L4 or an A30? The L4 is the newer GPU.</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p><strong>The A30</strong>, about 3× faster (~62 vs ~20 tokens/s). Single-user decode is memory-bound, and the A30 has 933 GB/s against the L4's 300 GB/s. Newer is not automatically faster — check which resource the task needs.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q4.</strong> Ignoring the KV cache, how many users must an H100 serve at once before Qwen3-8B decode becomes compute-bound?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Each extra user adds about 1 FLOP per byte read, so you need about as many users as the ridge point: <strong>~295 users</strong>. Long before that, KV cache reads and memory capacity get in the way (Lesson 0.3). You can check this in the <a href="#batch-explorer">batching explorer</a>.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q5.</strong> Qwen3-32B reads about 64 GB per token. Compare the single-user ceiling on <strong>one H100</strong> with <strong>four A30s</strong>, each holding and reading a quarter of the model.</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <ul>
+          <li>One H100: 64 GB ÷ 3,350 GB/s = 19.1 ms, so about <strong>52 tokens/s</strong>.</li>
+          <li>Four A30s: each reads 16 GB at 933 GB/s, all at the same time: 17.1 ms, so about <strong>58 tokens/s</strong>.</li>
+        </ul>
+        <p>On paper, four A30s match one H100 — <strong>but</strong> this ignores the time the four GPUs spend exchanging results at every layer. Whether that overhead is small or ruinous depends on how they are connected. That is Lesson 0.4, and it is what Phase 5 measures.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q6.</strong> A 2,000-token prompt arrives. Which finishes prefill first: an L4 (121 TFLOPS in BF16) or an A30 (165 TFLOPS)?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Prefill is compute-bound, so compare compute: 27.8 TFLOP ÷ 165 TFLOPS = <strong>168 ms on the A30</strong>, against 27.8 ÷ 121 = <strong>230 ms on the L4</strong>. The A30 wins again, but by much less than in Q3, because this time the gap in compute matters, not the gap in bandwidth.</p>
+      </div></details>
+    </div>
+
+    <!-- ============================================================ wrap-up -->
+    <h2 id="takeaways">Key takeaways</h2>
+    <ul class="takeaways">
+      <li>An LLM's weights live in GPU memory and must <strong>stream into the compute units for every token</strong>.</li>
+      <li>Generating text for one user does about <strong>1 FLOP per byte read</strong>, far below what any GPU can handle, so it is <strong>memory-bound</strong>. Bandwidth sets the speed limit.</li>
+      <li><strong>Single-user ceiling ≈ bytes of weights ÷ memory bandwidth.</strong></li>
+      <li><strong>Batching</strong> lets many users share one read of the weights, multiplying total throughput with almost no extra time per step — until the KV cache or the ridge point gets in the way.</li>
+      <li><strong>Prefill is compute-bound; decode is memory-bound.</strong> They are limited by different parts of the GPU.</li>
+    </ul>
+
+    <h2 id="glossary">Glossary</h2>
+    <dl class="glossary">
+      <dt>Token</dt><dd>The unit of text a model reads and writes: a word, part of a word, or punctuation.</dd>
+      <dt>Parameters, weights</dt><dd>The numbers a model learned in training, stored as matrices. "8B" means about 8 billion of them.</dd>
+      <dt>Kernel</dt><dd>A function that runs on the GPU, launched by the CPU.</dd>
+      <dt>SM (Streaming Multiprocessor)</dt><dd>The GPU's repeated building block.</dd>
+      <dt>Tensor core</dt><dd>A unit inside each SM that multiplies small blocks of matrices in one step.</dd>
+      <dt>Warp</dt><dd>A group of 32 GPU threads that execute together.</dd>
+      <dt>HBM, GDDR, VRAM</dt><dd>Types of, and a common name for, GPU memory.</dd>
+      <dt>Memory bandwidth</dt><dd>Bytes per second between GPU memory and the SMs.</dd>
+      <dt>FLOP, TFLOPS</dt><dd>One floating-point operation; trillions of them per second.</dd>
+      <dt>BF16, FP8</dt><dd>Number formats using 2 bytes and 1 byte per number.</dd>
+      <dt>Dense vs sparse</dt><dd>Real compute vs the doubled figure that needs specially pruned weights.</dd>
+      <dt>Arithmetic intensity</dt><dd>FLOPs a task performs per byte it reads.</dd>
+      <dt>Ridge point</dt><dd>The intensity at which a GPU switches from memory-bound to compute-bound.</dd>
+      <dt>Memory-bound, compute-bound</dt><dd>Limited by data movement; limited by arithmetic.</dd>
+      <dt>Prefill</dt><dd>Processing the whole prompt at once. Compute-bound.</dd>
+      <dt>Decode</dt><dd>Generating output one token at a time. Memory-bound.</dd>
+      <dt>Batch</dt><dd>A group of requests processed together in one step.</dd>
+      <dt>KV cache</dt><dd>The model's stored memory of the conversation so far (Lesson 0.3).</dd>
+    </dl>
+
+    <h2 id="sources">Sources</h2>
+    <div class="sources">
+      <p><strong>GPU specifications</strong> (NVIDIA product pages, read 2026-12-08):
+        <a href="https://www.nvidia.com/en-us/data-center/products/a30-gpu/">A30</a>,
+        <a href="https://www.nvidia.com/en-us/data-center/a100/">A100</a>,
+        <a href="https://www.nvidia.com/en-us/data-center/h100/">H100</a>,
+        <a href="https://www.nvidia.com/en-us/data-center/l4/">L4</a>,
+        <a href="https://www.nvidia.com/en-us/data-center/h200/">H200</a>.</p>
+      <p><strong>Model facts:</strong></p>
+      <ul>
+        <li><a href="https://huggingface.co/Qwen/Qwen3-8B">Qwen3-8B model card</a> (8.2B parameters, 6.95B non-embedding) and <a href="https://huggingface.co/Qwen/Qwen3-8B/raw/main/config.json">config.json</a> (vocabulary 151,936, hidden size 4,096, separate input and output embeddings).</li>
+        <li><a href="https://huggingface.co/Qwen/Qwen3-32B">Qwen3-32B model card</a> (32.8B parameters, 31.2B non-embedding) and <a href="https://huggingface.co/Qwen/Qwen3-32B/raw/main/config.json">config.json</a>.</li>
+      </ul>
+      <p><strong>GPU tools:</strong></p>
+      <ul>
+        <li><a href="https://docs.nvidia.com/deploy/nvidia-smi/index.html">nvidia-smi documentation</a> — the GPU-Util definition quoted in Section 9.</li>
+        <li><a href="https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html">DCGM feature overview</a> — profiling metrics such as SM activity, tensor activity and memory-bandwidth utilisation.</li>
+      </ul>
+      <p><strong>Further reading:</strong></p>
+      <ul>
+        <li>Williams, Waterman and Patterson, <em>"Roofline: An Insightful Visual Performance Model for Multicore Architectures"</em>, Communications of the ACM 52(4), 2009 — the original roofline paper (<a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2008/EECS-2008-134.html">open-access technical-report version</a>).</li>
+        <li>Horace He, <a href="https://horace.io/brrr_intro.html"><em>Making Deep Learning Go Brrrr From First Principles</em></a> — compute vs memory vs overhead, explained clearly.</li>
+        <li>kipply, <a href="https://kipp.ly/transformer-inference-arithmetic/"><em>Transformer Inference Arithmetic</em></a> — the same style of back-of-envelope math, applied to transformers.</li>
+        <li><a href="https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/nvidia-ampere-architecture-whitepaper.pdf">NVIDIA Ampere architecture whitepaper</a> — the inside of an SM in detail.</li>
+      </ul>
+    </div>
+
+    <div class="next">
+      <p class="label">Next lesson (planned)</p>
+      <p class="title">0.2 Inside a transformer</p>
+      <p>What those 8.2 billion parameters actually are, and what the model computes for each token.</p>
+    </div>
+
+  </main>
+</div>
+</body>
+</html>

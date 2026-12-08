@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets and local settings
+.env
+.env.*
+.claude/settings.local.json
+
+# Model weights and large artefacts (never commit these)
+*.safetensors
+*.bin
+*.gguf
+checkpoints/
+
+# Local assistant instructions (kept on this machine only)
+CLAUDE.md
