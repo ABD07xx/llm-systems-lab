@@ -6,7 +6,9 @@ A hands-on path from **"what is a GPU?"** to **serving a 32-billion-parameter mo
 
 ## Reading the course
 
-The lessons are web pages. Open **`index.html`** in any browser — double-click it, or run:
+**Read it online:** [abd07xx.github.io/llm-systems-lab](https://abd07xx.github.io/llm-systems-lab/), on a computer or a phone.
+
+To read it offline, open **`index.html`** in any browser — double-click it, or run:
 
 ```bash
 open index.html        # macOS
@@ -15,7 +17,6 @@ xdg-open index.html    # Linux
 
 Nothing needs installing or building. The pages work offline; with an internet connection they also load their web fonts.
 
-> GitHub shows `.html` files as source code, not as pages, so clone or download the repo to read it.
 
 ## Layout
 
