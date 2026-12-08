@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inside a transformer — LLM Systems Lab</title>
+<meta name="description" content="Lesson 0.2: what a model actually computes for each token, and where its parameters live.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,200..900;1,8..60,200..900&display=swap">
+<link rel="stylesheet" href="../assets/lab.css">
+<script src="../assets/lab.js"></script>
+<script src="../assets/data.js" defer></script>
+<script src="../assets/widgets.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to the lesson</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../index.html">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"/><path d="M9 2v3M12 2v3M15 2v3M9 19v3M12 19v3M15 19v3M2 9h3M2 12h3M2 15h3M19 9h3M19 12h3M19 15h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      LLM Systems Lab
+    </a>
+    <span class="topbar-spacer"></span>
+    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-controls="rail">Contents</button>
+    <button type="button" data-theme-toggle>Dark mode</button>
+  </div>
+</header>
+
+<div class="layout">
+
+  <nav class="rail" id="rail" aria-label="Course contents">
+    <h2>Phase 0: Foundations</h2>
+    <ol>
+      <li><a href="01-gpu-anatomy.html"><span class="num">0.1</span>GPU anatomy</a></li>
+      <li><a href="02-inside-a-transformer.html" aria-current="page"><span class="num">0.2</span>Inside a transformer</a></li>
+      <li><a href="03-memory-math.html"><span class="num">0.3</span>Memory math</a></li>
+      <li><a href="04-how-gpus-talk.html"><span class="num">0.4</span>How GPUs talk to each other</a></li>
+    </ol>
+    <h2>On this page</h2>
+    <ol data-spy>
+      <li><a href="#tokens"><span class="num">1</span>From text to tokens</a></li>
+      <li><a href="#vectors"><span class="num">2</span>From tokens to vectors</a></li>
+      <li><a href="#residual-stream"><span class="num">3</span>The residual stream</a></li>
+      <li><a href="#one-layer"><span class="num">4</span>Inside one layer</a></li>
+      <li><a href="#attention"><span class="num">5</span>Attention</a></li>
+      <li><a href="#mlp"><span class="num">6</span>The MLP</a></li>
+      <li><a href="#next-token"><span class="num">7</span>Choosing the next token</a></li>
+      <li><a href="#parameters"><span class="num">8</span>Where the parameters live</a></li>
+      <li><a href="#kv-cache"><span class="num">9</span>The KV cache</a></li>
+      <li><a href="#long-prompts"><span class="num">10</span>Long prompts</a></li>
+      <li><a href="#check-yourself"><span class="num">11</span>Check yourself</a></li>
+      <li><a href="#takeaways"><span class="num"></span>Key takeaways</a></li>
+      <li><a href="#glossary"><span class="num"></span>Glossary</a></li>
+      <li><a href="#sources"><span class="num"></span>Sources</a></li>
+    </ol>
+  </nav>
+
+  <main id="content" class="lesson">
+
+    <p class="crumbs"><a href="../index.html">Course</a> / Phase 0: Foundations / Lesson 0.2</p>
+    <h1>Inside a transformer</h1>
+    <p class="lead">What does a model actually compute for each token, and where do its 8.2 billion parameters live?</p>
+    <dl class="meta">
+      <div><dt>Reading time</dt><dd>about 35 minutes</dd></div>
+      <div><dt>You need</dt><dd><a href="01-gpu-anatomy.html">Lesson 0.1</a></dd></div>
+      <div><dt>Running example</dt><dd>Qwen3-8B, with Qwen3-0.6B and Qwen3-32B for comparison</dd></div>
+    </dl>
+
+    <p>Lesson 0.1 treated a model as a pile of weights that the GPU has to read for every token. This lesson opens the pile. You will follow one token from raw text to the next word the model picks, see what each part of the model does with it, and count exactly where all 8.2 billion parameters sit. Every later phase builds on this picture: uncensoring edits one part of it, fine-tuning adjusts another, and serving engines exist to run it fast.</p>
+
+    <p><strong>Make a guess before you start.</strong> The paper that introduced this design was called <em>"Attention Is All You Need"</em>. What share of Qwen3-8B's parameters do you think belong to attention? The answer is in Section 8.</p>
+
+    <figure class="panel wide" aria-labelledby="jr-title">
+      <p class="panel-title" id="jr-title">The journey of one token through Qwen3-8B</p>
+      <p class="panel-sub">The gold line is the <strong>residual stream</strong>: the running list of numbers each token carries through the model. The "+" marks are where a part of the model adds its result to it.</p>
+      <ol class="journey-steps">
+        <li><span class="j-name">Text</span><span class="j-detail">"The cat sat"</span></li>
+        <li><span class="j-name">Tokenizer</span><span class="j-detail">Splits the text into tokens and looks up their ID numbers: 785, 8251, 7578. <a href="#tokens">Section 1</a></span></li>
+        <li><span class="j-name">Embedding table</span><span class="j-detail">Each ID picks one row of a table: the token becomes a list of 4,096 numbers. <a href="#vectors">Section 2</a></span></li>
+        <li class="j-layers">
+          <div class="j-group">
+            <p class="j-repeat">Repeated in 36 layers</p>
+            <ol class="j-sub">
+              <li><span class="j-name">Attention</span><span class="j-detail">Each token gathers information from the tokens before it, and adds it in. <a href="#attention">Section 5</a></span></li>
+              <li><span class="j-name">MLP</span><span class="j-detail">Each token processes what it now holds, on its own, and adds the result. <a href="#mlp">Section 6</a></span></li>
+            </ol>
+          </div>
+        </li>
+        <li><span class="j-name">Output layer</span><span class="j-detail">Turns the last token's 4,096 numbers into 151,936 scores, one for every possible next token. <a href="#next-token">Section 7</a></span></li>
+        <li><span class="j-name">Next token</span><span class="j-detail">Scores become probabilities and one token is picked — for example " on". Then the whole journey runs again for it.</span></li>
+      </ol>
+    </figure>
+
+    <!-- ============================================================ 1 -->
+    <h2 id="tokens"><span class="pad">1</span>From text to tokens</h2>
+
+    <p>A model cannot read letters. Before anything else, a <span class="term" title="The program that splits text into tokens from a fixed vocabulary and turns each into an ID number.">tokenizer</span> splits the text into <strong>tokens</strong> — pieces from a fixed list called the <strong>vocabulary</strong> — and replaces each piece with its ID number. Qwen3's tokenizer knows 151,669 tokens.</p>
+
+    <p>These are real splits, produced by Qwen3's own tokenizer file. A <span class="tok"><span class="sp">␣</span></span> marks a space, which belongs to the token after it.</p>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Text</th><th>Tokens</th><th class="n">Count</th></tr></thead>
+        <tbody>
+          <tr><td>The cat sat on the mat.</td><td><span class="toks"><span class="tok">The</span><span class="tok"><span class="sp">␣</span>cat</span><span class="tok"><span class="sp">␣</span>sat</span><span class="tok"><span class="sp">␣</span>on</span><span class="tok"><span class="sp">␣</span>the</span><span class="tok"><span class="sp">␣</span>mat</span><span class="tok">.</span></span></td><td class="n">7</td></tr>
+          <tr><td>Unbelievable!</td><td><span class="toks"><span class="tok">Un</span><span class="tok">belie</span><span class="tok">vable</span><span class="tok">!</span></span></td><td class="n">4</td></tr>
+          <tr><td>GPUs are memory-bound.</td><td><span class="toks"><span class="tok">GP</span><span class="tok">Us</span><span class="tok"><span class="sp">␣</span>are</span><span class="tok"><span class="sp">␣</span>memory</span><span class="tok">-bound</span><span class="tok">.</span></span></td><td class="n">6</td></tr>
+          <tr><td><code>def add(a, b): return a + b</code></td><td><span class="toks"><span class="tok">def</span><span class="tok"><span class="sp">␣</span>add</span><span class="tok">(a</span><span class="tok">,</span><span class="tok"><span class="sp">␣</span>b</span><span class="tok">):</span><span class="tok"><span class="sp">␣</span>return</span><span class="tok"><span class="sp">␣</span>a</span><span class="tok"><span class="sp">␣</span>+</span><span class="tok"><span class="sp">␣</span>b</span></span></td><td class="n">10</td></tr>
+          <tr><td><span lang="hi">नमस्ते दुनिया</span> <small>(Hindi, "hello world")</small></td><td>Several tokens are fragments of a single character</td><td class="n">13</td></tr>
+        </tbody>
+        <caption>Tokenized with <code>tokenizer.json</code> from the Qwen3-8B repository. "The cat sat" becomes the IDs 785, 8251 and 7578.</caption>
+      </table>
+    </div>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a box of building blocks</p>
+      <p>Think of the vocabulary as a box of building blocks. Common words like " cat" get a block of their own. A rarer word like <em>unbelievable</em> is built from smaller blocks. Using single letters would make every sentence a very long chain of tiny blocks; giving every possible word its own block would need millions of them. Tokens are the compromise.</p>
+    </aside>
+
+    <p>Two consequences matter for the rest of the course:</p>
+    <ul>
+      <li><strong>Everything is counted in tokens, not words.</strong> Compute, memory and the KV cache all grow per token.</li>
+      <li><strong>The same idea can take very different numbers of tokens.</strong> The Hindi phrase above is 2 words but 13 tokens, while the English sentence is 6 words and 7 tokens. Text in a language the tokenizer handles less efficiently needs more compute and memory per word.</li>
+    </ul>
+
+    <!-- ============================================================ 2 -->
+    <h2 id="vectors"><span class="pad">2</span>From tokens to vectors</h2>
+
+    <p>An ID number is just a label. To give the model something to compute with, each ID picks one row from the <span class="term" title="A table with one row of numbers per token in the vocabulary. Looking up a token's row turns it into a vector.">embedding table</span>. In Qwen3-8B every row is a list of <strong>4,096 numbers</strong> — a <strong>vector</strong>. That width, 4,096, is called the model's <span class="term" title="The number of values in each token's vector as it moves through the model: 4,096 for Qwen3-8B.">hidden size</span>, and it stays the same all the way through.</p>
+
+    <p>The table has 151,936 rows of 4,096 numbers: 622 million parameters. It has slightly more rows than the tokenizer's 151,669 tokens; 151,936 is a round multiple of 128, and the extra rows are simply unused.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a dictionary written in numbers</p>
+      <p>The embedding table is a dictionary where every entry is a description made of 4,096 numbers instead of words. Nobody wrote these descriptions — training adjusted them until tokens used in similar ways ended up with similar numbers.</p>
+    </aside>
+
+    <p>For each token only <strong>one row</strong> is looked up. That is why Lesson 0.1 left this table out of the bytes read per token: the GPU never reads all of it at once.</p>
+
+    <!-- ============================================================ 3 -->
+    <h2 id="residual-stream"><span class="pad">3</span>The residual stream: one running vector per token</h2>
+
+    <p>Each token's vector now travels through the model's 36 layers. No layer replaces it. Every layer <strong>reads</strong> the current vector, computes something, and <strong>adds</strong> its result back on top. This running vector is called the <span class="term" title="The vector each token carries through the model. Every layer reads it and adds its own result to it; nothing overwrites it.">residual stream</span>.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: 36 editors and one shared document</p>
+      <p>Picture a document passed down a line of 36 editors. Each editor reads the current version and writes notes in the margin. Nobody erases anything; every note stays for the editors after them to read. At the end, the last page holds the combined work of all 36.</p>
+    </aside>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Why this matters later</p>
+      <p>Because everything a model "thinks" passes through this one stream, it is where we look inside a model. In Phase 1 you will pull the stream out at any layer and watch it change. In Phase 2 you will find the direction in this stream that makes a model refuse, and remove it.</p>
+    </aside>
+
+    <!-- ============================================================ 4 -->
+    <h2 id="one-layer"><span class="pad">4</span>Inside one layer</h2>
+
+    <p>Every layer has two parts, always in the same order: <strong>attention</strong>, then the <strong>MLP</strong>. Each part works on a normalised copy of the stream and adds its result back:</p>
+
+<pre><code>stream = stream + Attention( Norm(stream) )
+stream = stream + MLP( Norm(stream) )</code></pre>
+
+    <p>The <strong>Norm</strong> step (Qwen3 uses one called <span class="term" title="Root Mean Square normalisation: rescales a vector so its typical size is 1, then applies learned per-number scales.">RMSNorm</span>) rescales the vector to a standard size before each part reads it, like setting a microphone to a consistent level before recording. It has almost no parameters.</p>
+
+    <p>All 36 layers of Qwen3-8B have exactly this shape. They differ only in the numbers inside — their weights.</p>
+
+    <!-- ============================================================ 5 -->
+    <h2 id="attention"><span class="pad">5</span>Attention: tokens talk to each other</h2>
+
+    <p>On its own, the token " sat" says little. To be useful, its vector needs information from the tokens before it — who sat? <span class="term" title="The part of each layer where every token gathers information from earlier tokens.">Attention</span> is the only place in a transformer where tokens exchange information.</p>
+
+    <p>Each token turns its (normalised) vector into three new vectors:</p>
+    <ul>
+      <li>a <strong>query</strong> — what am I looking for?</li>
+      <li>a <strong>key</strong> — what do I contain?</li>
+      <li>a <strong>value</strong> — what will I hand over if someone attends to me?</li>
+    </ul>
+    <p>The token compares its query with the key of every earlier token. Each comparison is a <strong>dot product</strong> (multiply the two vectors number by number and add up the results): a high score means a good match. The scores go through <span class="term" title="A function that turns a list of scores into positive weights that add up to 100%. Higher scores get exponentially more weight.">softmax</span>, which turns them into weights that add up to 100%. The token then takes that weighted mix of the values and adds it to its stream.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: searching a library</p>
+      <p>The <strong>query</strong> is what you type into the search box. The <strong>keys</strong> are the titles on the spines. The <strong>values</strong> are what is inside the books. You don't take one book; you skim the best matches, giving the most attention to the closest titles.</p>
+    </aside>
+
+    <h3>A worked example with toy numbers</h3>
+    <p>Say the token " sat" ends up with these scores against the tokens it can see (the numbers are invented to keep the arithmetic simple):</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Token " sat" looks at</th><th class="n">Score (query · key)</th><th class="n">After softmax</th></tr></thead>
+        <tbody>
+          <tr><td>"The"</td><td class="n">0</td><td class="n">18.6%</td></tr>
+          <tr class="highlight"><td>" cat"</td><td class="n">1</td><td class="n">50.6%</td></tr>
+          <tr><td>" sat" (itself)</td><td class="n">0.5</td><td class="n">30.7%</td></tr>
+        </tbody>
+        <caption>Softmax: each weight is e<sup>score</sup> divided by the sum, so e<sup>1</sup> = 2.72 out of 1 + 2.72 + 1.65 = 5.37 gives 50.6%. Real scores come from vectors of 128 numbers, divided by √128 to keep them in a sensible range.</caption>
+      </table>
+    </div>
+
+    <p>So " sat" takes half of what it adds from " cat" — exactly the information it needed.</p>
+
+    <h3>Only looking backwards</h3>
+    <p>A token may attend to itself and to earlier tokens, never to later ones. This rule is called the <strong>causal mask</strong>. It is what lets the model generate text left to right: when it writes a new token, everything that token needs is already there.</p>
+
+    <h3>Many heads, shared keys</h3>
+    <p>Attention does not happen once per layer but 32 times side by side, in 32 <strong>heads</strong>. Each head has its own queries and works with 128 numbers, so different heads can track different relationships — which noun a verb belongs to, which earlier word a pronoun means, and so on.</p>
+
+    <p>Qwen3-8B uses <span class="term" title="Grouped-query attention: several query heads share one key head and one value head, which shrinks the KV cache.">grouped-query attention (GQA)</span>: its 32 query heads share just <strong>8</strong> sets of keys and values, four query heads per set. Keys and values are what the KV cache stores (Section 9), so sharing them makes that cache four times smaller.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a study group</p>
+      <p>Thirty-two students each ask their own questions, but they share eight copies of the textbook — four students per copy. Each student still gets their own answers, and the library only has to keep eight books on the shelf instead of thirty-two.</p>
+    </aside>
+
+    <h3>Knowing where words are</h3>
+    <p>Comparing queries with keys says nothing about order: "dog bites man" and "man bites dog" would look alike. Qwen3 adds position with <span class="term" title="Rotary position embedding: rotates each query and key by an angle that depends on the token's position, so attention scores reflect how far apart tokens are.">RoPE</span> (rotary position embedding). Before comparing, each query and key is rotated by an angle that depends on its position, like a clock hand turned further for later tokens. The comparison then naturally reflects how far apart two tokens are.</p>
+
+    <!-- ============================================================ 6 -->
+    <h2 id="mlp"><span class="pad">6</span>The MLP: each token thinks on its own</h2>
+
+    <p>After attention, every token holds information gathered from its context. The <span class="term" title="Multi-layer perceptron: the part of each layer that processes every token's vector on its own. It holds most of a transformer's parameters.">MLP</span> (also called the feed-forward layer) now processes each token's vector <strong>separately</strong> — no information passes between tokens here.</p>
+
+    <p>In Qwen3-8B the MLP widens the vector, filters it, and narrows it back:</p>
+    <ol>
+      <li>Two matrices (called <em>gate</em> and <em>up</em>) each turn the 4,096 numbers into 12,288.</li>
+      <li>The gate's output goes through a smooth on/off function called SiLU and is multiplied, number by number, with the up output. This combination is called SwiGLU.</li>
+      <li>A third matrix (<em>down</em>) turns the 12,288 numbers back into 4,096, which are added to the stream.</li>
+    </ol>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: the meeting and the desk</p>
+      <p>Attention is a meeting where everyone shares information. The MLP is going back to your own desk afterwards and working through what you heard, using your own reference notes. Research suggests the MLP is where much of a model's stored knowledge lives: one well-known paper describes these layers as working like <em>key-value memories</em>.</p>
+    </aside>
+
+    <p>The MLP is also where most of the parameters are: each Qwen3-8B layer has 151 million in its MLP against 42 million in attention.</p>
+
+    <!-- ============================================================ 7 -->
+    <h2 id="next-token"><span class="pad">7</span>From the last vector to the next token</h2>
+
+    <p>After all 36 layers, one final norm is applied. Then the <strong>output layer</strong> — a second table of 151,936 × 4,096 numbers — turns the <em>last</em> token's vector into 151,936 scores, one for every token in the vocabulary. These raw scores are called <span class="term" title="The raw scores the output layer gives every possible next token, before they are turned into probabilities.">logits</span>. Softmax turns them into probabilities, and one token is chosen.</p>
+
+    <p>How it is chosen is up to you:</p>
+    <ul>
+      <li><strong>Greedy:</strong> always take the most likely token.</li>
+      <li><strong><span class="term" title="A setting that sharpens (below 1) or flattens (above 1) the probabilities before a token is picked.">Temperature</span>:</strong> divide every score by a number before softmax. Below 1 makes the favourite even more likely; above 1 spreads the chances out.</li>
+      <li><strong>Top-p:</strong> keep only the smallest set of tokens whose probabilities add up to <em>p</em> (for example 90%), and pick among them.</li>
+    </ul>
+
+    <h3>A worked example with toy numbers</h3>
+    <p>After "The cat sat", suppose three candidates get these scores (again invented for simplicity):</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Candidate</th><th class="n">Score</th><th class="n">Temperature 0.5</th><th class="n">Temperature 1</th><th class="n">Temperature 2</th></tr></thead>
+        <tbody>
+          <tr><td>" on"</td><td class="n">2.0</td><td class="n">84.4%</td><td class="n">62.9%</td><td class="n">48.1%</td></tr>
+          <tr><td>" down"</td><td class="n">1.0</td><td class="n">11.4%</td><td class="n">23.1%</td><td class="n">29.2%</td></tr>
+          <tr><td>" quietly"</td><td class="n">0.5</td><td class="n">4.2%</td><td class="n">14.0%</td><td class="n">22.7%</td></tr>
+        </tbody>
+        <caption>A real model chooses among all 151,936 tokens, not three.</caption>
+      </table>
+    </div>
+
+    <p>The chosen token is added to the text, and the whole journey runs again for it. One pass through the model per new token: that loop is <strong>decode</strong>, the memory-bound phase from Lesson 0.1.</p>
+
+    <!-- ============================================================ 8 -->
+    <h2 id="parameters"><span class="pad">8</span>Where the 8.2 billion parameters live</h2>
+
+    <p>Now everything can be counted. Each weight matrix has a shape set by the model's <code>config.json</code>, and its parameter count is simply rows × columns. One layer of Qwen3-8B:</p>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Part</th><th>Matrix</th><th>Shape</th><th class="n">Parameters</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="4">Attention</td><td>Query</td><td>4,096 × 4,096 (32 heads × 128)</td><td class="n">16.8 million</td></tr>
+          <tr><td>Key</td><td>4,096 × 1,024 (8 heads × 128)</td><td class="n">4.2 million</td></tr>
+          <tr><td>Value</td><td>4,096 × 1,024 (8 heads × 128)</td><td class="n">4.2 million</td></tr>
+          <tr><td>Output</td><td>4,096 × 4,096</td><td class="n">16.8 million</td></tr>
+          <tr><td rowspan="3">MLP</td><td>Gate</td><td>4,096 × 12,288</td><td class="n">50.3 million</td></tr>
+          <tr><td>Up</td><td>4,096 × 12,288</td><td class="n">50.3 million</td></tr>
+          <tr><td>Down</td><td>12,288 × 4,096</td><td class="n">50.3 million</td></tr>
+          <tr class="highlight"><td colspan="3"><strong>One layer</strong> (plus two tiny norms)</td><td class="n"><strong>192.9 million</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Thirty-six layers of 192.9 million make <strong>6.95 billion</strong> — exactly the "non-embedding parameters" figure on Qwen3-8B's model card. Add the two 622-million tables (input and output) and you get <strong>8.19 billion</strong>, which the card rounds to 8.2B. Nothing is hidden: the whole model is these matrices.</p>
+
+    <figure class="panel wide" data-widget="param-map" id="param-map" aria-labelledby="pm-title">
+      <p class="panel-title" id="pm-title">Where the parameters live</p>
+      <p class="panel-sub">Counted from each model's config.json. The bar shows each part's share of the whole model.</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>Model</legend>
+          <div class="chips">
+            <input type="radio" name="pm-model" id="pm-06b" value="qwen3-0.6b"><label for="pm-06b">Qwen3-0.6B</label>
+            <input type="radio" name="pm-model" id="pm-8b" value="qwen3-8b" checked><label for="pm-8b">Qwen3-8B</label>
+            <input type="radio" name="pm-model" id="pm-32b" value="qwen3-32b"><label for="pm-32b">Qwen3-32B</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="prows">
+        <div class="prow prow-head" aria-hidden="true"><span>Part</span><span></span><span>Parameters</span><span>Share</span><span>BF16</span></div>
+        <div class="prow" data-row="embed"><span class="prow-name">Input embedding table</span><div class="track"><div class="bar mem" data-bar style="width:7.598%"></div></div><span class="prow-val" data-val>622 million</span><span class="prow-share" data-share>7.6%</span><span class="prow-gb" data-gb>1.24 GB</span></div>
+        <div class="prow" data-row="attn"><span class="prow-name">Attention, all layers</span><div class="track"><div class="bar mem" data-bar style="width:18.435%"></div></div><span class="prow-val" data-val>1.51 billion</span><span class="prow-share" data-share>18.4%</span><span class="prow-gb" data-gb>3.02 GB</span></div>
+        <div class="prow" data-row="mlp"><span class="prow-name">MLP, all layers</span><div class="track"><div class="bar mem" data-bar style="width:66.366%"></div></div><span class="prow-val" data-val>5.44 billion</span><span class="prow-share" data-share>66.4%</span><span class="prow-gb" data-gb>10.9 GB</span></div>
+        <div class="prow" data-row="out"><span class="prow-name">Output layer</span><div class="track"><div class="bar mem" data-bar style="width:7.598%"></div></div><span class="prow-val" data-val>622 million</span><span class="prow-share" data-share>7.6%</span><span class="prow-gb" data-gb>1.24 GB</span></div>
+      </div>
+      <p class="widget-verdict" data-out="verdict"><strong>Total: 8.19 billion parameters, 16.4 GB in BF16</strong> (model card: 8.2B). The MLPs hold 66% of the model. The input and output tables are 15% together, and the share shrinks as models get deeper.</p>
+      <p class="widget-note">Norms are left out of the rows: they hold well under 0.1% of any of these models.</p>
+    </figure>
+
+    <p>So the answer to the guess at the top: <strong>attention is about 18%</strong> of Qwen3-8B. The MLPs hold two-thirds. Three things to notice when you switch models:</p>
+    <ul>
+      <li><strong>The split between attention and MLP barely changes</strong> from 8B to 32B: the models are scaled up in proportion.</li>
+      <li><strong>Qwen3-0.6B shares one table</strong> for input and output ("tied embeddings"), and that single table is 26% of the whole model. Vocabulary tables don't shrink with the model, so in small models they are a big slice.</li>
+      <li><strong>In Qwen3-32B the query width (64 heads × 128 = 8,192) is bigger than the hidden size (5,120).</strong> Attention width and stream width are separate choices.</li>
+    </ul>
+
+    <!-- ============================================================ 9 -->
+    <h2 id="kv-cache"><span class="pad">9</span>The KV cache: the model's notes</h2>
+
+    <p>Look again at decode. To produce each new token, its query must be compared with the <strong>keys of every earlier token</strong>, and it must mix their <strong>values</strong> — in every one of the 36 layers. Those keys and values never change once computed. Recomputing them for the whole conversation at every step would be enormously wasteful.</p>
+
+    <p>So the model computes each token's keys and values once and keeps them in GPU memory. That store is the <span class="term" title="The keys and values of every earlier token, kept in GPU memory so they don't have to be recomputed at every step.">KV cache</span>:</p>
+    <ul>
+      <li><strong>Prefill</strong> computes keys and values for the whole prompt at once and fills the cache.</li>
+      <li><strong>Each decode step</strong> adds one token's keys and values, and reads all the earlier ones.</li>
+    </ul>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: minutes of a meeting</p>
+      <p>Instead of replaying the whole recording every time someone new speaks, you keep written minutes and glance over them. The minutes grow with every speaker — and so does the KV cache with every token.</p>
+    </aside>
+
+    <p>How big is it? Per token and per layer, Qwen3-8B stores a key and a value for each of its 8 key-value heads: 2 × 8 × 128 numbers × 2 bytes = 4 KiB. Across 36 layers that is <strong>144 KiB for every token</strong>. Without grouped-query attention (32 key-value heads instead of 8) it would be 576 KiB. <a href="03-memory-math.html#how-many">Lesson 0.3</a> turns this into the question that matters: how many tokens, for how many users, fit on a GPU?</p>
+
+    <!-- ============================================================ 10 -->
+    <h2 id="long-prompts"><span class="pad">10</span>Why long prompts get slow</h2>
+
+    <p>During prefill, every prompt token passes through every weight matrix once, so the <strong>weights math grows in step with the prompt length</strong>. Attention is different: every token compares itself with every earlier token. A prompt of <em>T</em> tokens has about <em>T</em>²/2 such pairs, so <strong>attention math grows with the length squared</strong>. Double the prompt and attention does four times the work.</p>
+
+    <p>For Qwen3-8B, the attention math in prefill is about 2 × 32 heads × 128 × 36 layers × <em>T</em>² FLOPs. At short lengths it is a rounding error; at long lengths it catches up.</p>
+
+    <figure class="panel wide" data-widget="prompt-growth" data-model="qwen3-8b" data-gpu="a30" id="prompt-growth" aria-labelledby="pg-title">
+      <p class="panel-title" id="pg-title">Prefill math as the prompt grows: Qwen3-8B</p>
+      <p class="panel-sub">Drag the slider. Weights math grows with the prompt length; attention math grows with its square.</p>
+      <div class="control" style="margin-bottom:18px">
+        <label for="pg-tokens">Prompt length</label>
+        <div class="slider-row">
+          <input type="range" id="pg-tokens" min="80" max="150" step="1" value="110" aria-valuetext="2,048 tokens">
+          <span class="slider-value" data-val="tokens">2,048 tokens</span>
+        </div>
+      </div>
+      <div class="segbar">
+        <div class="seg seg-weights" data-seg="weights" style="flex-basis:95.833%" aria-label="Weights math: 95.8%"><span>96%</span></div>
+        <div class="seg seg-attn" data-seg="attention" style="flex-basis:4.167%" aria-label="Attention math: 4.2%"><span></span></div>
+      </div>
+      <div class="legend"><span><span class="key-swatch cmp"></span>Weights math</span><span><span class="key-swatch attn"></span>Attention math</span></div>
+      <dl class="stats">
+        <div class="stat"><dt>Weights math</dt><dd><span data-val="weights">28.4</span> <small>TFLOP</small></dd></div>
+        <div class="stat"><dt>Attention math</dt><dd><span data-val="attention">1.24</span> <small>TFLOP</small></dd></div>
+        <div class="stat"><dt>Attention's share</dt><dd data-val="share">4.2%</dd></div>
+        <div class="stat"><dt>A30, at best</dt><dd data-val="time">180 ms</dd></div>
+      </dl>
+      <p class="widget-note">Matrix math only. "At best" assumes the A30 runs at its full 165 TFLOPS, so real prefill takes longer. Qwen3-8B's native context is 32,768 tokens.</p>
+    </figure>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th class="n">Prompt length</th><th class="n">Weights math</th><th class="n">Attention math</th><th class="n">Attention's share</th><th class="n">A30, at best</th></tr></thead>
+        <tbody>
+          <tr><td class="n">2,048</td><td class="n">28.4 TFLOP</td><td class="n">1.24 TFLOP</td><td class="n">4.2%</td><td class="n">180 ms</td></tr>
+          <tr><td class="n">8,192</td><td class="n">114 TFLOP</td><td class="n">19.8 TFLOP</td><td class="n">14.8%</td><td class="n">810 ms</td></tr>
+          <tr class="highlight"><td class="n">32,768</td><td class="n">455 TFLOP</td><td class="n">317 TFLOP</td><td class="n">41.0%</td><td class="n">4.7 s</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>At Qwen3-8B's full native context, attention is 41% of the prefill math, and the two would be equal at about 47,000 tokens. This is the "squared" growth Lesson 0.1 promised. It is one reason pasting a very long document makes you wait so long for the first word.</p>
+
+    <p>Decode feels it too, more gently: each new token's attention reads the <em>whole</em> KV cache, so every step reads a little more than the one before. <a href="03-memory-math.html#kv-reads">Lesson 0.3</a> puts numbers on that.</p>
+
+    <!-- ============================================================ 11 -->
+    <h2 id="check-yourself"><span class="pad">11</span>Check yourself</h2>
+
+    <p>Predict first, then open the answer.</p>
+
+    <div class="question">
+      <p><strong>Q1.</strong> "The cat sat on the mat." is 7 tokens. Why is " cat" one token with a space in front, instead of a space token followed by "cat"?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Qwen3's tokenizer attaches a word's leading space to the word itself. That keeps common words as a single token and keeps sequences short. It is why "The" (start of the text, no space) and " the" (mid-sentence) are different tokens with different IDs.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q2.</strong> Qwen3-8B has 32 query heads and 8 key-value heads. How big would its KV cache be per token if every query head had its own keys and values?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>2 × 32 × 128 × 2 bytes = 16 KiB per layer, × 36 layers = <strong>576 KiB per token</strong> — four times the real 144 KiB. Grouped-query attention lets the same GPU hold four times as many tokens.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q3.</strong> How many parameters are in one Qwen3-32B layer's query matrix? (Hidden size 5,120; 64 heads of 128.)</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>5,120 × (64 × 128) = 5,120 × 8,192 = <strong>41.9 million</strong>, which is 2.5 times Qwen3-8B's 16.8 million.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q4.</strong> A prompt goes from 2,048 to 16,384 tokens (8 times longer). How much more weights math does prefill need, and how much more attention math?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Weights math: <strong>8×</strong> (it grows with length). Attention math: <strong>64×</strong> (8², because it grows with the square). Check it with the slider: 28.4 → 228 TFLOP, and 1.24 → 79.2 TFLOP.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q5.</strong> Why does Lesson 0.1 count the output layer as read for every token, but not the input embedding table?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>The input table is only <em>looked up</em>: one row per token. The output layer must compute a score for every one of the 151,936 possible next tokens, so all of its 622 million parameters take part in every step.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q6.</strong> In the temperature example, what happens to the chance of " on" as the temperature gets closer and closer to 0?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>It approaches <strong>100%</strong>. Dividing by a tiny temperature stretches the gaps between scores enormously, so softmax gives almost everything to the top score. Temperature near 0 behaves like greedy decoding.</p>
+      </div></details>
+    </div>
+
+    <!-- ============================================================ wrap-up -->
+    <h2 id="takeaways">Key takeaways</h2>
+    <ul class="takeaways">
+      <li>Text becomes <strong>tokens</strong>, tokens become <strong>vectors</strong> of 4,096 numbers, and each vector travels through the model as a <strong>residual stream</strong> that every layer adds to.</li>
+      <li>Every layer is <strong>attention</strong> (tokens exchange information, looking only backwards) followed by an <strong>MLP</strong> (each token processes its own vector).</li>
+      <li>The <strong>output layer</strong> turns the last vector into a score for every possible next token; sampling picks one, and decode repeats the journey.</li>
+      <li>In Qwen3-8B, <strong>MLPs hold two-thirds of the parameters</strong>; attention holds about 18%.</li>
+      <li>The <strong>KV cache</strong> stores every earlier token's keys and values (144 KiB per token for Qwen3-8B) so they are never recomputed.</li>
+      <li>Weights math grows with prompt length; <strong>attention math grows with its square</strong>.</li>
+    </ul>
+
+    <h2 id="glossary">Glossary</h2>
+    <dl class="glossary">
+      <dt>Tokenizer, vocabulary, token ID</dt><dd>The program that splits text into tokens; the fixed list of tokens it knows; each token's number in that list.</dd>
+      <dt>Embedding table</dt><dd>One row of numbers per token; looking up a token's row turns it into a vector.</dd>
+      <dt>Vector, hidden size</dt><dd>A list of numbers; the length of each token's vector inside the model (4,096 for Qwen3-8B).</dd>
+      <dt>Residual stream</dt><dd>The running vector each token carries; every layer reads it and adds to it.</dd>
+      <dt>Layer</dt><dd>One attention part plus one MLP part, each with a norm in front. Qwen3-8B has 36.</dd>
+      <dt>RMSNorm</dt><dd>Rescales a vector to a standard size before attention or the MLP reads it.</dd>
+      <dt>Attention</dt><dd>Where tokens gather information from earlier tokens.</dd>
+      <dt>Query, key, value</dt><dd>What a token looks for, what it contains, and what it hands over.</dd>
+      <dt>Softmax</dt><dd>Turns scores into positive weights that add up to 100%.</dd>
+      <dt>Causal mask</dt><dd>The rule that a token can only attend to itself and earlier tokens.</dd>
+      <dt>Head</dt><dd>One of several attention computations running side by side in a layer.</dd>
+      <dt>Grouped-query attention (GQA)</dt><dd>Several query heads share one set of keys and values, shrinking the KV cache.</dd>
+      <dt>RoPE</dt><dd>Rotary position embedding: encodes position by rotating queries and keys.</dd>
+      <dt>MLP, SwiGLU</dt><dd>The per-token part of each layer; SwiGLU is the gated design Qwen3 uses.</dd>
+      <dt>Logits</dt><dd>The output layer's raw score for every possible next token.</dd>
+      <dt>Temperature, top-p</dt><dd>Settings that control how adventurous the choice of next token is.</dd>
+      <dt>KV cache</dt><dd>Stored keys and values of earlier tokens, kept in GPU memory.</dd>
+    </dl>
+
+    <h2 id="sources">Sources</h2>
+    <div class="sources">
+      <p><strong>Model facts</strong> (Hugging Face, read 2026-12-08):</p>
+      <ul>
+        <li>Qwen3-8B <a href="https://huggingface.co/Qwen/Qwen3-8B">model card</a> (8.2B parameters, 6.95B non-embedding; 36 layers; 32 query and 8 key-value heads; 32,768-token native context) and <a href="https://huggingface.co/Qwen/Qwen3-8B/raw/main/config.json">config.json</a> (hidden size 4,096; intermediate size 12,288; head dimension 128; vocabulary 151,936; separate input and output tables; SiLU activation; RMSNorm; RoPE).</li>
+        <li>Qwen3-0.6B <a href="https://huggingface.co/Qwen/Qwen3-0.6B">model card</a> (0.6B parameters, 0.44B non-embedding) and <a href="https://huggingface.co/Qwen/Qwen3-0.6B/raw/main/config.json">config.json</a> (tied input and output tables).</li>
+        <li>Qwen3-32B <a href="https://huggingface.co/Qwen/Qwen3-32B">model card</a> and <a href="https://huggingface.co/Qwen/Qwen3-32B/raw/main/config.json">config.json</a>.</li>
+        <li>Token splits: produced with the <code>tokenizer.json</code> file in the Qwen3-8B repository, using the Hugging Face <code>tokenizers</code> library.</li>
+      </ul>
+      <p><strong>Papers behind each part:</strong></p>
+      <ul>
+        <li>Vaswani et al., <a href="https://arxiv.org/abs/1706.03762"><em>Attention Is All You Need</em></a>, 2017 — the transformer.</li>
+        <li>Zhang and Sennrich, <a href="https://arxiv.org/abs/1910.07467"><em>Root Mean Square Layer Normalization</em></a>, 2019 — RMSNorm.</li>
+        <li>Su et al., <a href="https://arxiv.org/abs/2104.09864"><em>RoFormer: Enhanced Transformer with Rotary Position Embedding</em></a>, 2021 — RoPE.</li>
+        <li>Ainslie et al., <a href="https://arxiv.org/abs/2305.13245"><em>GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</em></a>, 2023 — grouped-query attention.</li>
+        <li>Shazeer, <a href="https://arxiv.org/abs/2002.05202"><em>GLU Variants Improve Transformer</em></a>, 2020 — SwiGLU.</li>
+        <li>Geva et al., <a href="https://arxiv.org/abs/2012.14913"><em>Transformer Feed-Forward Layers Are Key-Value Memories</em></a>, 2021 — the MLP as memory.</li>
+      </ul>
+      <p><strong>Further reading:</strong></p>
+      <ul>
+        <li>Jay Alammar, <a href="https://jalammar.github.io/illustrated-transformer/"><em>The Illustrated Transformer</em></a> — the classic picture-by-picture walkthrough.</li>
+        <li>kipply, <a href="https://kipp.ly/transformer-inference-arithmetic/"><em>Transformer Inference Arithmetic</em></a> — the parameter and FLOP counting from this lesson, taken further.</li>
+      </ul>
+    </div>
+
+    <div class="next">
+      <p class="label">Next lesson</p>
+      <p class="title"><a href="03-memory-math.html">0.3 Memory math</a></p>
+      <p>How big the weights and the KV cache really get, and how many users fit on a GPU.</p>
+    </div>
+
+  </main>
+</div>
+</body>
+</html>

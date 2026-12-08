@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How GPUs talk to each other — LLM Systems Lab</title>
+<meta name="description" content="Lesson 0.4: how several GPUs share one model, what they have to exchange, and what that exchanging slows down.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,200..900;1,8..60,200..900&display=swap">
+<link rel="stylesheet" href="../assets/lab.css">
+<script src="../assets/lab.js"></script>
+<script src="../assets/data.js" defer></script>
+<script src="../assets/widgets.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to the lesson</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../index.html">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"/><path d="M9 2v3M12 2v3M15 2v3M9 19v3M12 19v3M15 19v3M2 9h3M2 12h3M2 15h3M19 9h3M19 12h3M19 15h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      LLM Systems Lab
+    </a>
+    <span class="topbar-spacer"></span>
+    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-controls="rail">Contents</button>
+    <button type="button" data-theme-toggle>Dark mode</button>
+  </div>
+</header>
+
+<div class="layout">
+
+  <nav class="rail" id="rail" aria-label="Course contents">
+    <h2>Phase 0: Foundations</h2>
+    <ol>
+      <li><a href="01-gpu-anatomy.html"><span class="num">0.1</span>GPU anatomy</a></li>
+      <li><a href="02-inside-a-transformer.html"><span class="num">0.2</span>Inside a transformer</a></li>
+      <li><a href="03-memory-math.html"><span class="num">0.3</span>Memory math</a></li>
+      <li><a href="04-how-gpus-talk.html" aria-current="page"><span class="num">0.4</span>How GPUs talk to each other</a></li>
+    </ol>
+    <h2>On this page</h2>
+    <ol data-spy>
+      <li><a href="#why-split"><span class="num">1</span>Why one GPU isn't enough</a></li>
+      <li><a href="#three-ways"><span class="num">2</span>Three ways to split</a></li>
+      <li><a href="#tensor"><span class="num">3</span>Tensor parallelism up close</a></li>
+      <li><a href="#collectives"><span class="num">4</span>The language of exchanges</a></li>
+      <li><a href="#links"><span class="num">5</span>The links</a></li>
+      <li><a href="#delay-size"><span class="num">6</span>Delay and size</a></li>
+      <li><a href="#four-a30s"><span class="num">7</span>Four A30s or one H100?</a></li>
+      <li><a href="#pipelines"><span class="num">8</span>Pipelines across machines</a></li>
+      <li><a href="#choosing"><span class="num">9</span>Choosing a split</a></li>
+      <li><a href="#check-yourself"><span class="num">10</span>Check yourself</a></li>
+      <li><a href="#takeaways"><span class="num"></span>Key takeaways</a></li>
+      <li><a href="#glossary"><span class="num"></span>Glossary</a></li>
+      <li><a href="#sources"><span class="num"></span>Sources</a></li>
+    </ol>
+  </nav>
+
+  <main id="content" class="lesson">
+
+    <p class="crumbs"><a href="../index.html">Course</a> / Phase 0: Foundations / Lesson 0.4</p>
+    <h1>How GPUs talk to each other</h1>
+    <p class="lead">When a model doesn't fit on one GPU, how do several GPUs share it, and what does all their talking slow down?</p>
+    <dl class="meta">
+      <div><dt>Reading time</dt><dd>about 35 minutes</dd></div>
+      <div><dt>You need</dt><dd><a href="01-gpu-anatomy.html">Lessons 0.1</a> to <a href="03-memory-math.html">0.3</a></dd></div>
+      <div><dt>Running example</dt><dd>Qwen3-32B on four A30s</dd></div>
+    </dl>
+
+    <p>Lessons 0.1 to 0.3 kept the model on one GPU. Qwen3-32B doesn't fit on an A30: its weights take 61 GiB in BF16, and an A30 has 24. This lesson splits it across several GPUs. Splitting is easy to describe and easy to get wrong, because the pieces have to keep talking to each other, and talking is slow compared with reading memory. By the end you will be able to choose a split for any model and number of GPUs, and estimate what the talking slows down.</p>
+
+    <p><strong>Make a guess before you start.</strong> Lesson 0.1's last question found that four A30s, each reading a quarter of Qwen3-32B, beat one H100 on paper: 17.1 ms per token against 19.1 ms. Once the four GPUs have to exchange results, do they still win? The answer is in Section 7, and it depends on one number nobody can work out on paper.</p>
+
+    <figure class="panel wide" aria-labelledby="hero-title">
+      <p class="panel-title" id="hero-title">The further data travels, the slower it moves</p>
+      <p class="panel-sub">Lesson 0.1's memory hierarchy ended at GPU memory. Splitting a model adds the links below it.</p>
+      <ol class="hierarchy">
+        <li style="--depth:0" class="is-key"><span class="lvl">GPU memory<small>Each A30 reading its own weights</small></span><span class="size">933 GB/s</span><span class="speed">The yardstick</span></li>
+        <li style="--depth:1"><span class="lvl">NVLink bridge<small>A direct cable between two A30s</small></span><span class="size">100 GB/s each way</span><span class="speed">9× slower</span></li>
+        <li style="--depth:2"><span class="lvl">PCIe Gen4<small>The ordinary slot every GPU sits in</small></span><span class="size">31.5 GB/s each way</span><span class="speed">30× slower</span></li>
+        <li style="--depth:3"><span class="lvl">Network<small>Between machines; 25 Gbit/s as an example</small></span><span class="size">3.1 GB/s each way</span><span class="speed">300× slower</span></li>
+      </ol>
+      <div class="hierarchy-axis"><span>Inside one GPU</span><span>Between machines</span></div>
+    </figure>
+
+    <!-- ============================================================ 1 -->
+    <h2 id="why-split"><span class="pad">1</span>Why one GPU isn't enough</h2>
+
+    <p>There are three different reasons to use more than one GPU, and they lead to different answers:</p>
+    <ul>
+      <li><strong>The model doesn't fit.</strong> Qwen3-32B needs 61.0 GiB in BF16. Even in 4-bit, one A30 is left with 3.5 GiB of KV cache room, too little to start with its default maximum length (Lesson 0.3).</li>
+      <li><strong>One user needs tokens faster.</strong> Decode speed is set by how fast the weights are read (Lesson 0.1). Four GPUs reading a quarter each, at the same time, read the whole model four times faster.</li>
+      <li><strong>Many users need serving.</strong> If the model fits on one GPU, more users only need more copies of it.</li>
+    </ul>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a busy kitchen</p>
+      <p>If there are too many customers, open a second identical kitchen. If one dish is too big for one cook, the cooks must share the work on it, and now they have to keep handing things to each other. The first problem is easy. This lesson is mostly about the second.</p>
+    </aside>
+
+    <!-- ============================================================ 2 -->
+    <h2 id="three-ways"><span class="pad">2</span>Three ways to split</h2>
+
+    <p>Every way of spreading a model over GPUs is built from three ideas. Each GPU below holds the blue part of each layer.</p>
+
+    <figure class="wide" aria-labelledby="split-title">
+      <p class="panel-title" id="split-title">Three ways to put a model on four GPUs</p>
+      <div class="split-grid">
+        <div class="split-col">
+          <h3>Copies</h3>
+          <p class="split-sub">Every GPU holds the whole model and serves its own users.</p>
+          <div class="gpu-row" aria-hidden="true">
+            <div class="gpu-box"><b>GPU 1</b><div class="stack"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div></div>
+            <div class="gpu-box"><b>GPU 2</b><div class="stack"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div></div>
+            <div class="gpu-box"><b>GPU 3</b><div class="stack"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div></div>
+            <div class="gpu-box"><b>GPU 4</b><div class="stack"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div></div>
+          </div>
+          <p class="split-talk"><strong>Talk:</strong> never. Only works if the model fits on one GPU.</p>
+        </div>
+        <div class="split-col">
+          <h3>Pipeline</h3>
+          <p class="split-sub">Each GPU holds a block of consecutive layers and passes each token on.</p>
+          <div class="gpu-row" aria-hidden="true">
+            <div class="gpu-box"><b>GPU 1</b><div class="stack"><i class="on"></i><i class="on"></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+            <div class="gpu-box"><b>GPU 2</b><div class="stack"><i></i><i></i><i class="on"></i><i class="on"></i><i></i><i></i><i></i><i></i></div></div>
+            <div class="gpu-box"><b>GPU 3</b><div class="stack"><i></i><i></i><i></i><i></i><i class="on"></i><i class="on"></i><i></i><i></i></div></div>
+            <div class="gpu-box"><b>GPU 4</b><div class="stack"><i></i><i></i><i></i><i></i><i></i><i></i><i class="on"></i><i class="on"></i></div></div>
+          </div>
+          <p class="split-talk"><strong>Talk:</strong> once at each boundary between GPUs, per step.</p>
+        </div>
+        <div class="split-col">
+          <h3>Tensor</h3>
+          <p class="split-sub">Each GPU holds a slice of every layer, and all four work on every layer together.</p>
+          <div class="gpu-row" aria-hidden="true">
+            <div class="gpu-box"><b>GPU 1</b><div class="stack q1"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+            <div class="gpu-box"><b>GPU 2</b><div class="stack q2"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+            <div class="gpu-box"><b>GPU 3</b><div class="stack q3"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+            <div class="gpu-box"><b>GPU 4</b><div class="stack q4"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+          </div>
+          <p class="split-talk"><strong>Talk:</strong> twice in every layer, per step: 128 times for Qwen3-32B.</p>
+        </div>
+      </div>
+      <figcaption>Each bar is one layer (8 drawn; Qwen3-32B has 64). Blue is the part of the layer that GPU holds.</figcaption>
+    </figure>
+
+    <p>Their usual names: copies are <span class="term" title="Running several full copies of a model, each serving its own users. Also called data parallelism.">data parallelism</span> (or simply replicas), splitting by layers is <span class="term" title="Splitting a model into blocks of consecutive layers, one block (a stage) per GPU or machine.">pipeline parallelism</span>, and splitting every layer is <span class="term" title="Splitting every weight matrix across GPUs, so all of them work on every layer together and exchange results after each part.">tensor parallelism</span>. Real setups mix them: for example tensor parallelism inside each machine and pipeline parallelism between machines (Section 9).</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: the kitchen again</p>
+      <p><strong>Copies</strong> are identical kitchens side by side. A <strong>pipeline</strong> is an assembly line: one station makes the base, then passes it to the next. <strong>Tensor</strong> splitting is four cooks working on the same dish at the same moment, each doing a quarter of every step, and pooling their bowls after each one.</p>
+    </aside>
+
+    <!-- ============================================================ 3 -->
+    <h2 id="tensor"><span class="pad">3</span>Tensor parallelism up close</h2>
+
+    <p>A matrix multiply can be cut into pieces that need no talking at all. Take the MLP of one Qwen3-32B layer (Lesson 0.2), split over four GPUs:</p>
+
+<pre><code>gate and up (5,120 × 25,600 each): each GPU holds 6,400 of the 25,600 columns
+                                   → computes its own 6,400 numbers           (no talking)
+down (25,600 × 5,120):             each GPU holds the matching 6,400 rows
+                                   → produces a full 5,120-number vector,
+                                     but only a partial sum
+all-reduce:                        add the four partial vectors
+                                   → every GPU now has the real result</code></pre>
+
+    <p>Attention splits the same way, by heads. Qwen3-32B's 64 query heads and 8 key-value heads become 16 and 2 per GPU; each GPU runs attention for its own heads, and the output matrix again leaves four partial vectors to add. So every layer needs <strong>two exchanges</strong>, one after attention and one after the MLP, and Qwen3-32B's 64 layers need <strong>128 per step</strong>. (There is also one after the embedding lookup and one at the output layer; this lesson leaves those two out of the arithmetic.) This is exactly how vLLM's code for Qwen3 is built.</p>
+
+    <p>Each exchange carries one vector of 5,120 numbers per token: 5,120 × 2 bytes = <strong>10 KiB</strong> in BF16.</p>
+
+    <p>Two side effects:</p>
+    <ul>
+      <li><strong>The KV cache is split too.</strong> Each GPU stores keys and values only for its own KV heads, so each holds a quarter of every token's cache.</li>
+      <li><strong>Not every split is allowed.</strong> vLLM refuses to start unless the number of attention heads divides evenly by the number of GPUs. Qwen3-32B can be split over 2, 4 or 8 GPUs, but not 3. (Split over more GPUs than there are KV heads, and vLLM gives each GPU a copy of a shared KV head.)</li>
+    </ul>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a group project</p>
+      <p>Four students each write a quarter of every chapter. Nobody can start chapter two until the four quarters of chapter one have been put together and shared, because chapter two builds on all of it. Writing is split four ways; merging happens after every chapter.</p>
+    </aside>
+
+    <!-- ============================================================ 4 -->
+    <h2 id="collectives"><span class="pad">4</span>The language of exchanges</h2>
+
+    <p>GPUs exchange data through a library called <span class="term" title="NVIDIA Collective Communications Library: the software NVIDIA GPUs use to exchange data with each other, inside a machine and across a network.">NCCL</span> (pronounced "nickel"). Its operations are called <strong>collectives</strong>, because every GPU in the group takes part. Three matter here:</p>
+    <ul>
+      <li><strong>All-reduce:</strong> every GPU puts in a vector, and every GPU gets back the sum. Tensor parallelism uses it twice per layer.</li>
+      <li><strong>All-gather:</strong> every GPU puts in a piece, and every GPU gets back all the pieces.</li>
+      <li><strong>Send and receive:</strong> one GPU hands data to another. Pipeline parallelism uses this.</li>
+    </ul>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>All-reduce on four GPUs</th><th class="n">GPU 1</th><th class="n">GPU 2</th><th class="n">GPU 3</th><th class="n">GPU 4</th></tr></thead>
+        <tbody>
+          <tr><td>Before: each GPU's partial result</td><td class="n">3</td><td class="n">1</td><td class="n">4</td><td class="n">2</td></tr>
+          <tr class="highlight"><td>After: everyone has the sum</td><td class="n">10</td><td class="n">10</td><td class="n">10</td><td class="n">10</td></tr>
+        </tbody>
+        <caption>One number stands in for each of the 5,120 in the real vectors.</caption>
+      </table>
+    </div>
+
+    <p>A common way to do it is a <strong>ring</strong>: the GPUs pass pieces of their vectors around a circle, adding as they go, then pass the finished sums around once more. Each GPU ends up sending 2 × (N − 1) ÷ N times the vector's size: <strong>1×</strong> for two GPUs, <strong>1.5×</strong> for four.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: counting votes</p>
+      <p>Four counting rooms each tally their own ballot boxes. A room's tally means nothing alone; the result only exists once the four are added and every room has the national total. That is an all-reduce.</p>
+    </aside>
+
+    <!-- ============================================================ 5 -->
+    <h2 id="links"><span class="pad">5</span>The links</h2>
+
+    <p>How fast an exchange is depends on the wire it travels over. Compare each link with the 933 GB/s at which an A30 reads its own memory:</p>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Link</th><th class="n">Spec sheet</th><th class="n">Each way</th><th class="n">Slower than A30 memory</th></tr></thead>
+        <tbody>
+          <tr><td>NVLink bridge between two A30s</td><td class="n">200 GB/s</td><td class="n">100 GB/s</td><td class="n">9×</td></tr>
+          <tr><td>NVLink on an H100 SXM server, for comparison</td><td class="n">900 GB/s</td><td class="n">450 GB/s</td><td class="n">2×</td></tr>
+          <tr class="highlight"><td>PCIe Gen4 x16</td><td class="n">64 GB/s</td><td class="n">31.5 GB/s</td><td class="n">30×</td></tr>
+          <tr><td>Network, 100 Gbit/s (example)</td><td class="n">100 Gbit/s</td><td class="n">12.5 GB/s</td><td class="n">75×</td></tr>
+          <tr><td>Network, 25 Gbit/s (example)</td><td class="n">25 Gbit/s</td><td class="n">3.1 GB/s</td><td class="n">300×</td></tr>
+        </tbody>
+        <caption>Spec-sheet figures from NVIDIA's A30 and H100 pages. Network speeds vary by provider and are examples only.</caption>
+      </table>
+    </div>
+
+    <aside class="callout trap">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l8 14.5H2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 8v4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.6" r="1.1" fill="currentColor"/></svg>A trap: spec sheets add both directions</p>
+      <p>NVIDIA's 64 GB/s for PCIe Gen4 is both directions added together. One direction is 16 billion transfers per second per lane × 16 lanes × 128/130 (encoding) ÷ 8 bits = <strong>31.5 GB/s</strong>. NVIDIA describes its NVLink figures as two-way totals too. And networks are quoted in <em>bits</em>: 25 Gbit/s ÷ 8 = 3.125 GB/s.</p>
+    </aside>
+
+    <p>Three practical facts follow:</p>
+    <ul>
+      <li><strong>An A30's NVLink bridge joins only two GPUs.</strong> Four A30s in one machine talk over PCIe, at least between the pairs.</li>
+      <li><strong>You can see how a machine's GPUs are connected</strong> with <code>nvidia-smi topo -m</code>. Phase 5 starts there.</li>
+      <li><strong>Between machines, data crosses a network card.</strong> Fast clusters use InfiniBand, where GPU memory can go straight onto the network. Ordinary networks pass through the CPU and its software first. The speed between the course's own machines is not known yet; Phase 5 measures it.</li>
+    </ul>
+
+    <!-- ============================================================ 6 -->
+    <h2 id="delay-size"><span class="pad">6</span>Delay and size</h2>
+
+    <p>An exchange is not just bytes ÷ speed. Every exchange also waits a <strong>fixed delay</strong> to start: launching the operation, getting every GPU to the same point, and passing through the network software. NVIDIA's own test tools describe the time as roughly "overhead + size / bw":</p>
+
+<pre><code>time of one exchange = fixed delay + bytes each GPU sends ÷ link speed (each way)
+
+two GPUs over PCIe, decode, one user:
+  bytes = 5,120 numbers × 2 bytes                = 10,240 bytes (10 KiB)
+  move  = 10,240 bytes ÷ 31.5 GB/s               = 0.33 µs
+
+two GPUs over PCIe, prefill, a 2,048-token prompt:
+  bytes = 2,048 × 10,240 bytes                   = 20,971,520 bytes (20 MiB)
+  move  = 20,971,520 bytes ÷ 31.5 GB/s           = 666 µs</code></pre>
+
+    <p><strong>The fixed delay can't be worked out on paper.</strong> It varies widely with the hardware and software: it is smallest between GPUs joined by NVLink inside one server, and largest across an ordinary network. This lesson lets you pick a guess; Phase 5 measures the real value with NVIDIA's <code>nccl-tests</code>. Whatever it turns out to be, the pattern is clear: one user's decode exchange moves so little data that the delay is nearly all of it, while a prompt's exchange is big enough that the link speed takes over.</p>
+
+    <figure class="panel wide" data-widget="exchange-time" data-model="qwen3-32b" id="exchange-time" aria-labelledby="et-title">
+      <p class="panel-title" id="et-title">One exchange between two GPUs: Qwen3-32B</p>
+      <p class="panel-sub">1 token is one user's decode step; thousands of tokens is a prompt being read (prefill).</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>Link</legend>
+          <div class="chips">
+            <input type="radio" name="et-link" id="et-nvlink" value="nvlink"><label for="et-nvlink">NVLink bridge</label>
+            <input type="radio" name="et-link" id="et-pcie" value="pcie4" checked><label for="et-pcie">PCIe Gen4</label>
+            <input type="radio" name="et-link" id="et-net" value="net25"><label for="et-net">25 Gbit/s network</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Fixed delay (your guess)</legend>
+          <div class="chips">
+            <input type="radio" name="et-delay" id="et-d5" value="5"><label for="et-d5">5 µs</label>
+            <input type="radio" name="et-delay" id="et-d25" value="25" checked><label for="et-d25">25 µs</label>
+            <input type="radio" name="et-delay" id="et-d200" value="200"><label for="et-d200">200 µs</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="control" style="margin-bottom:18px">
+        <label for="et-tokens">Tokens in the exchange</label>
+        <div class="slider-row">
+          <input type="range" id="et-tokens" min="0" max="130" step="1" value="0" aria-valuetext="1 token">
+          <span class="slider-value" data-val="tokens">1 token</span>
+        </div>
+      </div>
+      <div class="membar" aria-hidden="true">
+        <span class="mb-wait" data-seg="wait" style="flex-basis:98.716%"></span>
+        <span class="mb-net" data-seg="move" style="flex-basis:1.284%"></span>
+      </div>
+      <ul class="mb-key two">
+        <li><span class="key-swatch wait"></span><span><span class="mb-name">Fixed delay</span> <span class="mb-num" data-val="wait">25.0 µs</span></span></li>
+        <li><span class="key-swatch net"></span><span><span class="mb-name">Moving the data</span> <span class="mb-num" data-val="move">0.3 µs</span></span></li>
+      </ul>
+      <dl class="stats">
+        <div class="stat"><dt>Data each GPU sends</dt><dd data-val="bytes">10 KiB</dd></div>
+        <div class="stat"><dt>One exchange</dt><dd data-val="one">25.3 µs</dd></div>
+        <div class="stat"><dt>All 128 in a step</dt><dd data-val="all">3.2 ms</dd></div>
+        <div class="stat"><dt>Exchanges per step</dt><dd>128</dd></div>
+      </dl>
+      <p class="widget-verdict" data-out="verdict"><strong>The fixed delay is 99% of this exchange, so its size barely matters.</strong> All 128 exchanges in one pass through Qwen3-32B take 3.2 ms.</p>
+      <p class="widget-note">Two GPUs, so each sends the full vector once. Link speeds are each way; the network speed is an example. The fixed delay is your guess, not a measurement.</p>
+    </figure>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a letter and a house move</p>
+      <p>Posting a letter across town takes a day whether it is one page or ten: the delay is everything. Moving house takes as long as the number of truckloads: the size is everything. Decode exchanges are letters. Prefill exchanges are house moves.</p>
+    </aside>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Batching helps here too</p>
+      <p>When 100 users decode together, their 100 vectors travel in the same exchange: 1,000 KiB, which takes 33&nbsp;µs to move over PCIe, under one fixed delay instead of a hundred. Just as with the weights in Lesson 0.1, a batch shares the delay.</p>
+    </aside>
+
+    <!-- ============================================================ 7 -->
+    <h2 id="four-a30s"><span class="pad">7</span>Four A30s or one H100?</h2>
+
+    <p>Now Lesson 0.1's question can be answered properly. With tensor parallelism over four A30s in one machine, connected by PCIe:</p>
+
+<pre><code>one H100:              63.97 GB ÷ 3,350 GB/s          = 19.1 ms per token  (~52 tokens/s)
+four A30s, tensor 4:   15.99 GB ÷ 933 GB/s            = 17.1 ms reading
+                     + 128 exchanges × (delay + 0.49 µs)
+
+the two tie when:      128 × (delay + 0.49 µs) = 19.1 − 17.1 ms
+                       delay ≈ 15 µs per exchange</code></pre>
+
+    <p>(Each exchange moves 1.5 × 10 KiB = 15 KiB per GPU, because four GPUs share it; 15,360 bytes ÷ 31.5 GB/s = 0.49&nbsp;µs.) So the answer to the opening guess is: <strong>it depends on the fixed delay.</strong> Below about 15&nbsp;µs per exchange, the four A30s win; above it, the H100 does. At 5&nbsp;µs they manage ~56 tokens/s for one user; at 100&nbsp;µs only ~33.</p>
+
+    <figure class="panel wide" data-widget="split-compare" data-model="qwen3-32b" id="split-compare" aria-labelledby="sc-title">
+      <p class="panel-title" id="sc-title">One user's decode step: Qwen3-32B</p>
+      <p class="panel-sub">Four A30s in different layouts, against one H100. Inside a machine the GPUs use PCIe; between machines, a 25 Gbit/s network.</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>Layout</legend>
+          <div class="chips">
+            <input type="radio" name="sc-layout" id="sc-h100" value="h100"><label for="sc-h100">One H100</label>
+            <input type="radio" name="sc-layout" id="sc-tp4" value="tp4" checked><label for="sc-tp4">Tensor 4, one machine</label>
+            <input type="radio" name="sc-layout" id="sc-tp2pp2" value="tp2pp2"><label for="sc-tp2pp2">Tensor 2 + pipeline 2, two machines</label>
+            <input type="radio" name="sc-layout" id="sc-tp4x2" value="tp4x2"><label for="sc-tp4x2">Tensor 4 across two machines</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Delay per exchange inside a machine (your guess)</legend>
+          <div class="chips">
+            <input type="radio" name="sc-in" id="sc-in5" value="5"><label for="sc-in5">5 µs</label>
+            <input type="radio" name="sc-in" id="sc-in25" value="25" checked><label for="sc-in25">25 µs</label>
+            <input type="radio" name="sc-in" id="sc-in100" value="100"><label for="sc-in100">100 µs</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Delay per exchange between machines (your guess)</legend>
+          <div class="chips">
+            <input type="radio" name="sc-net" id="sc-net50" value="50"><label for="sc-net50">50 µs</label>
+            <input type="radio" name="sc-net" id="sc-net200" value="200" checked><label for="sc-net200">200 µs</label>
+            <input type="radio" name="sc-net" id="sc-net500" value="500"><label for="sc-net500">500 µs</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="membar" aria-hidden="true">
+        <span class="mb-weights" data-seg="read" style="flex-basis:84.010%"></span>
+        <span class="mb-net" data-seg="ex" style="flex-basis:15.990%"></span>
+      </div>
+      <ul class="mb-key two">
+        <li><span class="key-swatch mem"></span><span><span class="mb-name">Reading weights</span> <span class="mb-num" data-val="read">17.1 ms</span></span></li>
+        <li><span class="key-swatch net"></span><span><span class="mb-name">Exchanging</span> <span class="mb-num" data-val="ex">3.3 ms</span></span></li>
+      </ul>
+      <dl class="stats">
+        <div class="stat"><dt>Step time, at best</dt><dd><span data-val="step">20.4</span> <small>ms</small></dd></div>
+        <div class="stat"><dt>One user</dt><dd><span data-val="rate">~49</span> <small>tokens/s</small></dd></div>
+        <div class="stat"><dt>Exchanges inside a machine</dt><dd data-val="nin">128</dd></div>
+        <div class="stat"><dt>Exchanges across the network</dt><dd data-val="nnet">0</dd></div>
+      </dl>
+      <p class="widget-verdict" data-out="verdict"><strong>~49 tokens/s for one user: slower than one H100 (~52 tokens/s).</strong> The two tie when each exchange takes about 15&nbsp;µs.</p>
+      <p class="widget-note">Reading at full rated bandwidth, as in Lesson 0.1. Exchanges are counted as two per layer; the two at the start and end, and scheduling messages, are left out. The delays are guesses for Phase 5 to replace.</p>
+    </figure>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Layout</th><th class="n">Reading</th><th class="n">Exchanging</th><th class="n">Step</th><th class="n">One user</th></tr></thead>
+        <tbody>
+          <tr><td>One H100</td><td class="n">19.1 ms</td><td class="n">none</td><td class="n">19.1 ms</td><td class="n">~52 tokens/s</td></tr>
+          <tr class="highlight"><td>Tensor 4, one machine</td><td class="n">17.1 ms</td><td class="n">3.3 ms</td><td class="n">20.4 ms</td><td class="n">~49 tokens/s</td></tr>
+          <tr><td>Tensor 2 + pipeline 2, two machines</td><td class="n">34.3 ms</td><td class="n">3.4 ms</td><td class="n">37.7 ms</td><td class="n">~27 tokens/s</td></tr>
+          <tr><td>Tensor 4 across two machines</td><td class="n">17.1 ms</td><td class="n">26.2 ms</td><td class="n">43.4 ms</td><td class="n">~23 tokens/s</td></tr>
+        </tbody>
+        <caption>Every row except the first uses four A30s. Guessing 25&nbsp;µs per exchange inside a machine and 200&nbsp;µs between machines.</caption>
+      </table>
+    </div>
+
+    <p>The last row is the lesson: tensor parallelism across machines sends all 128 exchanges per step over the slowest link, and the exchanging takes longer than the reading. The pipeline row reads for twice as long, for a reason Section 8 explains.</p>
+
+    <!-- ============================================================ 8 -->
+    <h2 id="pipelines"><span class="pad">8</span>Pipelines across machines</h2>
+
+    <p>With a pipeline, very little crosses between stages. At each step, each token's stream moves from the last layer of one stage to the first layer of the next. vLLM sends it as two vectors of 5,120 numbers (the residual stream and the latest layer's output, which it keeps separate): <strong>20 KiB per token, once per step</strong>, against 128 exchanges per step for tensor parallelism. That is why pipelines suit slow links.</p>
+
+    <p>The catch is that <strong>stages take turns</strong>. For one user, stage 1 runs its 32 layers and hands over; only then can stage 2 run its 32. While one stage works, the other waits. That idle time is called the <span class="term" title="Time a pipeline stage sits idle, waiting for work from the stage before it or after it.">pipeline bubble</span>, and it is why the pipeline row in Section 7 reads for 34.3 ms: two stages, one after the other, each reading for 17.1 ms.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: an assembly line</p>
+      <p>A two-station car line building a single car is no faster than one station doing both jobs: each station waits while the other works. Putting more cars on the line keeps both stations busy. But if each station has to unpack its whole toolkit for every car that reaches it, a second car means unpacking twice. On a GPU, unpacking the toolkit is reading the weights.</p>
+    </aside>
+
+    <p>vLLM keeps one batch in flight for each stage, so both stages can work at the same time. During decode that helps less than it sounds. Each batch needs its own pass over a stage's weights, so while reading weights sets the pace, the stages still read for 34.3 ms per round: any number of users get one token each every 37.7 ms in Section 7's example, against every 20.4 ms with tensor 4, where all four GPUs read at once for the whole batch. Extra batches close the gap only when each user's own work dominates, such as reading long conversations' KV caches or the math of a long prompt.</p>
+
+    <p>So <strong>pipeline parallelism is slower than tensor parallelism during decode</strong>, for one user and for many. What it offers is everything else: room for a model that doesn't fit, and a single small hand-off per step instead of 128 exchanges, which is what makes it the right choice across a slow network.</p>
+
+    <!-- ============================================================ 9 -->
+    <h2 id="choosing"><span class="pad">9</span>Choosing a split</h2>
+
+    <p>Put together, the reasoning gives a short decision path:</p>
+
+    <ol class="journey-steps">
+      <li><span class="j-name">Does one copy fit on one GPU, with enough KV cache room?</span><span class="j-detail">Then don't split it. Run one copy per GPU and add copies for more users; they never need to talk. Qwen3-8B on A30s is this case.</span></li>
+      <li><span class="j-name">If not, split every layer across GPUs inside one machine.</span><span class="j-detail">Tensor parallelism keeps its 128 exchanges per token on the fastest link you have, ideally NVLink.</span></li>
+      <li><span class="j-name">If one machine isn't enough, use tensor parallelism inside each machine and pipeline parallelism between them.</span><span class="j-detail">Only one hand-off per step crosses the network. vLLM's documentation gives the same rule: tensor size = GPUs per machine, pipeline size = number of machines.</span></li>
+      <li><span class="j-name">Check what you actually got.</span><span class="j-detail">With <code>NCCL_DEBUG=TRACE</code>, NCCL logs how it sends data. vLLM's documentation explains the signs: <code>NET/IB/GDRDMA</code> means fast InfiniBand, <code>NET/Socket</code> means a plain network connection, which is not efficient for tensor parallelism across machines.</span></li>
+    </ol>
+
+    <h3>A worked example: two machines with two 24 GiB GPUs each</h3>
+    <p>Suppose Qwen3-32B runs on two machines, each with two 24 GiB GPUs such as the A30. The rule gives tensor size 2 and pipeline size 2. In vLLM, that is <code>--tensor-parallel-size 2 --pipeline-parallel-size 2</code>; across machines vLLM uses a tool called <span class="term" title="A framework for running Python programs across several machines. vLLM uses it by default to run one model over more than one machine.">Ray</span> by default, which Phase 5 sets up. Lesson 0.3's arithmetic carries over. Per GPU:</p>
+
+<pre><code>weights            ≈ a quarter of 65.52 GB = 16.38 GB = 15.256 GiB
+KV cache per token = 2 × 32 layers × 4 KV heads × 128 × 2 bytes
+                   = 65,536 bytes = 64 KiB
+KV cache room      = 24 − 15.256 − 2.5 GiB overhead = 6.244 GiB
+                   = 6,547,000 KiB
+tokens             = 6,547,000 KiB ÷ 64 KiB ≈ 102,000 tokens</code></pre>
+
+    <p>Each GPU holds half the layers and half the KV heads, so a quarter of every token's KV cache. Together the four hold about 102,000 tokens: 24 whole conversations of 4,096 tokens (102,000 ÷ 4,096 is just under 25), more than the 16 that fit next to Qwen3-32B on one 80 GiB GPU (Lesson 0.3). A 40,960-token conversation needs 2.5 GiB per GPU, so vLLM would start with its default maximum length. These are the predictions Phase 5 will test.</p>
+
+    <!-- ============================================================ 10 -->
+    <h2 id="check-yourself"><span class="pad">10</span>Check yourself</h2>
+
+    <p>Predict first, then open the answer.</p>
+
+    <div class="question">
+      <p><strong>Q1.</strong> You have four A30s and many users for Qwen3-8B, which fits on one A30. Tensor parallelism over all four, or four copies?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p><strong>Four copies.</strong> They never exchange anything, and each serves its own users, so total throughput is about four times one GPU's. Tensor parallelism would make each token faster for one user, but would add 72 exchanges per step and give up the independence.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q2.</strong> With tensor parallelism, how many exchanges does Qwen3-8B (36 layers) need per decode step?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Two per layer: <strong>72</strong>, plus the two at the start and end. Each carries one vector of 4,096 numbers per token: 8 KiB in BF16.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q3.</strong> Why won't vLLM split Qwen3-32B across three GPUs with tensor parallelism?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Each GPU must get a whole number of attention heads, and 64 doesn't divide by 3. vLLM checks this when it starts. Splits of 2, 4 or 8 work; a pipeline could use three GPUs, because it can hand out layers unevenly.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q4.</strong> Two GPUs on PCIe read a 2,048-token prompt with Qwen3-32B. How long does moving the data take for one exchange, and for all 128?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Each exchange moves 2,048 × 10 KiB = 20 MiB per GPU: 20,971,520 bytes ÷ 31.5 GB/s = <strong>0.67 ms</strong>. All 128 take <strong>85 ms</strong>, before any fixed delays. For a prompt, the link speed matters far more than the delay.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q5.</strong> In the tensor 2 + pipeline 2 layout, one user gets ~27 tokens/s, against ~49 for tensor 4 in one machine. Where did the difference go?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>The two pipeline stages take turns: for one user, the token passes through stage 1 and then stage 2, so the reading time doubles to 34.3 ms. More users don't close the gap while reading weights sets the pace, because each batch needs its own pass over each stage's weights. The pipeline's strengths are memory and a single hand-off per step across the network.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q6.</strong> NCCL's log shows <code>NET/Socket</code> between your two machines. Which layout from Section 7 suffers most, and why?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p><strong>Tensor 4 across two machines.</strong> A plain network connection has the longest delays, and that layout sends all 128 exchanges per step across it. A pipeline across the same connection sends only one hand-off per step.</p>
+      </div></details>
+    </div>
+
+    <!-- ============================================================ wrap-up -->
+    <h2 id="takeaways">Key takeaways</h2>
+    <ul class="takeaways">
+      <li>Split a model only when it doesn't fit or one user needs more speed. Otherwise run <strong>copies</strong>, which never talk.</li>
+      <li><strong>Tensor parallelism</strong> splits every layer: two all-reduces per layer, 128 per token for Qwen3-32B, each carrying 10 KiB per token.</li>
+      <li><strong>Pipeline parallelism</strong> splits by layers: only one hand-off per step, but the stages take turns, so during decode it is slower than tensor parallelism. Its strengths are memory and light network traffic.</li>
+      <li>Links slow down the further data travels: 933 GB/s inside an A30, 100 GB/s over its NVLink bridge, 31.5 GB/s over PCIe, a few GB/s over an ordinary network.</li>
+      <li>An exchange takes a <strong>fixed delay plus bytes ÷ speed</strong>. Decode exchanges are mostly delay; prefill exchanges are mostly size.</li>
+      <li>Four A30s beat one H100 for one user only if each exchange takes less than about <strong>15&nbsp;µs</strong>.</li>
+      <li>The rule: <strong>tensor parallelism inside a machine, pipeline parallelism between machines.</strong></li>
+    </ul>
+
+    <h2 id="glossary">Glossary</h2>
+    <dl class="glossary">
+      <dt>Data parallelism (copies, replicas)</dt><dd>Several full copies of a model, each serving its own users.</dd>
+      <dt>Tensor parallelism</dt><dd>Every weight matrix split across GPUs, which exchange results twice per layer.</dd>
+      <dt>Pipeline parallelism, stage</dt><dd>The model split into blocks of consecutive layers; each block is a stage.</dd>
+      <dt>Pipeline bubble</dt><dd>Time a stage sits idle waiting for another stage.</dd>
+      <dt>NCCL</dt><dd>NVIDIA's library for exchanging data between GPUs.</dd>
+      <dt>Collective</dt><dd>An exchange every GPU in a group takes part in.</dd>
+      <dt>All-reduce</dt><dd>Every GPU contributes a vector; every GPU receives the sum.</dd>
+      <dt>All-gather</dt><dd>Every GPU contributes a piece; every GPU receives all the pieces.</dd>
+      <dt>Ring</dt><dd>A way of doing an all-reduce by passing pieces around a circle of GPUs.</dd>
+      <dt>NVLink, NVLink bridge</dt><dd>NVIDIA's direct GPU-to-GPU links; a bridge joins two GPUs.</dd>
+      <dt>PCIe</dt><dd>The standard slot connecting a GPU to the rest of the machine.</dd>
+      <dt>InfiniBand</dt><dd>A fast network for clusters, which can move GPU memory straight onto the wire.</dd>
+      <dt>Fixed delay (latency)</dt><dd>The time an exchange takes before any data moves.</dd>
+      <dt>Ray</dt><dd>The tool vLLM uses by default to run one model across several machines.</dd>
+    </dl>
+
+    <h2 id="sources">Sources</h2>
+    <div class="sources">
+      <p><strong>Hardware</strong> (NVIDIA product pages, read 2026-12-08):</p>
+      <ul>
+        <li><a href="https://www.nvidia.com/en-us/data-center/products/a30-gpu/">A30</a>: 933 GB/s memory bandwidth; PCIe Gen4 64 GB/s; third-generation NVLink 200 GB/s through a bridge for up to two GPUs.</li>
+        <li><a href="https://www.nvidia.com/en-us/data-center/h100/">H100</a>: NVLink 900 GB/s and PCIe Gen5 128 GB/s on SXM. <a href="https://www.nvidia.com/en-us/data-center/a100/">A100</a>: NVLink 600 GB/s, PCIe Gen4 64 GB/s.</li>
+        <li><a href="https://www.nvidia.com/en-us/data-center/nvlink/">NVLink and NVLink Switch</a>: NVIDIA describes its NVLink figures as bidirectional.</li>
+      </ul>
+      <p><strong>Software behaviour</strong> (read 2026-12-08):</p>
+      <ul>
+        <li>vLLM 0.35.0: <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/models/qwen3.py">qwen3.py</a> (the output and down matrices are row-split and followed by an all-reduce; pipeline stages pass the hidden states and the residual), <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/layers/logits_processor.py">logits_processor.py</a> (the output layer's scores are gathered across GPUs), <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/model.py">config/model.py</a> (attention heads must divide by the tensor-parallel size), <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/vllm.py">config/vllm.py</a> (one batch in flight per pipeline stage), and the <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/docs/serving/parallelism_scaling.md">parallelism and scaling guide</a> (tensor size = GPUs per machine, pipeline size = machines; Ray by default across machines; reading NCCL logs).</li>
+        <li>NVIDIA <a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">nccl-tests performance notes</a> (time ≈ overhead + size / bandwidth; an all-reduce moves 2(n − 1)/n of the data per GPU) and the <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/collectives.html">NCCL collectives guide</a>.</li>
+      </ul>
+      <p><strong>Papers:</strong></p>
+      <ul>
+        <li>Shoeybi et al., <a href="https://arxiv.org/abs/1909.08053"><em>Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</em></a>, 2019 — tensor parallelism with two all-reduces per layer.</li>
+        <li>Huang et al., <a href="https://arxiv.org/abs/1811.06965"><em>GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism</em></a>, 2018 — pipeline parallelism and its bubble.</li>
+      </ul>
+    </div>
+
+    <div class="next">
+      <p class="label">Next: Phase 1 (planned)</p>
+      <p class="title">Inside a model</p>
+      <p>That completes Phase 0. Phase 1 loads a model, pulls out its internal signals, and watches prefill, decode and the KV cache happen, first on a laptop and then on one GPU.</p>
+    </div>
+
+  </main>
+</div>
+</body>
+</html>

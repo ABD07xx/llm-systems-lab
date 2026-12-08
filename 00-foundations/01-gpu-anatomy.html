@@ -34,9 +34,9 @@
     <h2>Phase 0: Foundations</h2>
     <ol>
       <li><a href="01-gpu-anatomy.html" aria-current="page"><span class="num">0.1</span>GPU anatomy</a></li>
-      <li><span class="planned"><span class="num">0.2</span>Inside a transformer</span></li>
-      <li><span class="planned"><span class="num">0.3</span>Memory math</span></li>
-      <li><span class="planned"><span class="num">0.4</span>How GPUs talk to each other</span></li>
+      <li><a href="02-inside-a-transformer.html"><span class="num">0.2</span>Inside a transformer</a></li>
+      <li><a href="03-memory-math.html"><span class="num">0.3</span>Memory math</a></li>
+      <li><a href="04-how-gpus-talk.html"><span class="num">0.4</span>How GPUs talk to each other</a></li>
     </ol>
     <h2>On this page</h2>
     <ol data-spy>
@@ -168,7 +168,7 @@
 
     <p>A kernel runs as thousands of lightweight <strong>threads</strong> spread across all the SMs. Threads are grouped into bundles of 32 called <strong>warps</strong>, which execute the same instruction together. You will not program at this level in this course — the libraries do it — but these words appear in profiling tools, so it helps to recognise them.</p>
 
-    <p>The <span class="term" title="The model's stored memory of the conversation so far. It grows with every token and lives in GPU memory.">KV cache</span> in the diagram is the model's stored memory of the conversation so far. It appears in Section 7 and gets a full lesson of its own (0.3).</p>
+    <p>The <span class="term" title="The model's stored memory of the conversation so far. It grows with every token and lives in GPU memory.">KV cache</span> in the diagram is the model's stored memory of the conversation so far. It appears in Section 7 and gets a full lesson of its own: <a href="03-memory-math.html">Lesson 0.3</a>.</p>
 
     <!-- ============================================================ 3 -->
     <h2 id="memory-hierarchy"><span class="pad">3</span>The memory hierarchy: the further away, the slower</h2>
@@ -443,7 +443,7 @@
         <div class="stat"><dt>Each user gets</dt><dd><span data-val="each">~62</span> <small>tokens/s</small></dd></div>
         <div class="stat"><dt>Limited by</dt><dd data-val="limit">Memory</dd></div>
       </dl>
-      <p class="widget-note"><span data-val="ridge">On the A30, the math catches up with memory at about 177 users.</span> Ignores KV cache reads and memory capacity, both of which lower these numbers in practice (Lesson 0.3).</p>
+      <p class="widget-note"><span data-val="ridge">On the A30, the math catches up with memory at about 177 users.</span> Ignores KV cache reads and memory capacity, both of which lower these numbers in practice (<a href="03-memory-math.html#kv-reads">Lesson 0.3</a>).</p>
     </figure>
 
     <p>The same numbers for the A30, at a few batch sizes:</p>
@@ -470,7 +470,7 @@
     <ol>
       <li><strong>Each user's own speed does not improve.</strong> Every user still gets one token per step, so each still sees at most ~62 tokens/s. Batching raises total throughput, not individual speed. Past the ridge point, each user actually gets slower: at 256 users a step takes 23.5 ms, about 43 tokens/s each.</li>
       <li><strong>The KV cache eats into the gain.</strong> Each user has their own KV cache, which must also be read every step — like each customer's own side order arriving on the van. With many users and long conversations those reads grow until they rival the weights, so in practice the line bends well before the ridge point.</li>
-      <li><strong>Memory capacity caps the batch.</strong> Every user's KV cache must <em>fit</em> in GPU memory. On a 24 GB A30 already holding 16.4 GB of weights, there is not room for 177 users with long conversations. Lesson 0.3 does this math.</li>
+      <li><strong>Memory capacity caps the batch.</strong> Every user's KV cache must <em>fit</em> in GPU memory. On a 24 GB A30 already holding 16.4 GB of weights, there is not room for 177 users with long conversations. <a href="03-memory-math.html#how-many">Lesson 0.3</a> does this math.</li>
     </ol>
 
     <!-- ============================================================ 8 -->
@@ -510,7 +510,7 @@
       </table>
     </div>
 
-    <p>This split explains a lot of real-world behaviour. Moving from an A30 to an H100, both phases get faster, but by different amounts: prefill by about 6× (the compute ratio), single-user decode by about 3.6× (the bandwidth ratio). Attention also adds math that grows with the prompt length <em>squared</em> — Lesson 0.2 shows why.</p>
+    <p>This split explains a lot of real-world behaviour. Moving from an A30 to an H100, both phases get faster, but by different amounts: prefill by about 6× (the compute ratio), single-user decode by about 3.6× (the bandwidth ratio). Attention also adds math that grows with the prompt length <em>squared</em> — <a href="02-inside-a-transformer.html#long-prompts">Lesson 0.2</a> shows why.</p>
 
     <!-- ============================================================ 9 -->
     <h2 id="gpu-util"><span class="pad">9</span>A trap: "GPU utilisation: 100%"</h2>
@@ -554,7 +554,7 @@
     <div class="question">
       <p><strong>Q4.</strong> Ignoring the KV cache, how many users must an H100 serve at once before Qwen3-8B decode becomes compute-bound?</p>
       <details><summary>Show the answer</summary><div class="answer">
-        <p>Each extra user adds about 1 FLOP per byte read, so you need about as many users as the ridge point: <strong>~295 users</strong>. Long before that, KV cache reads and memory capacity get in the way (Lesson 0.3). You can check this in the <a href="#batch-explorer">batching explorer</a>.</p>
+        <p>Each extra user adds about 1 FLOP per byte read, so you need about as many users as the ridge point: <strong>~295 users</strong>. Long before that, KV cache reads and memory capacity get in the way (<a href="03-memory-math.html#how-many">Lesson 0.3</a>). You can check this in the <a href="#batch-explorer">batching explorer</a>.</p>
       </div></details>
     </div>
 
@@ -565,7 +565,7 @@
           <li>One H100: 64 GB ÷ 3,350 GB/s = 19.1 ms, so about <strong>52 tokens/s</strong>.</li>
           <li>Four A30s: each reads 16 GB at 933 GB/s, all at the same time: 17.1 ms, so about <strong>58 tokens/s</strong>.</li>
         </ul>
-        <p>On paper, four A30s match one H100 — <strong>but</strong> this ignores the time the four GPUs spend exchanging results at every layer. Whether that overhead is small or ruinous depends on how they are connected. That is Lesson 0.4, and it is what Phase 5 measures.</p>
+        <p>On paper, four A30s match one H100 — <strong>but</strong> this ignores the time the four GPUs spend exchanging results at every layer. Whether that overhead is small or ruinous depends on how they are connected. That is <a href="04-how-gpus-talk.html#four-a30s">Lesson 0.4</a>, and it is what Phase 5 measures.</p>
       </div></details>
     </div>
 
@@ -605,7 +605,7 @@
       <dt>Prefill</dt><dd>Processing the whole prompt at once. Compute-bound.</dd>
       <dt>Decode</dt><dd>Generating output one token at a time. Memory-bound.</dd>
       <dt>Batch</dt><dd>A group of requests processed together in one step.</dd>
-      <dt>KV cache</dt><dd>The model's stored memory of the conversation so far (Lesson 0.3).</dd>
+      <dt>KV cache</dt><dd>The model's stored memory of the conversation so far (<a href="03-memory-math.html#kv-size">Lesson 0.3</a>).</dd>
     </dl>
 
     <h2 id="sources">Sources</h2>
@@ -636,8 +636,8 @@
     </div>
 
     <div class="next">
-      <p class="label">Next lesson (planned)</p>
-      <p class="title">0.2 Inside a transformer</p>
+      <p class="label">Next lesson</p>
+      <p class="title"><a href="02-inside-a-transformer.html">0.2 Inside a transformer</a></p>
       <p>What those 8.2 billion parameters actually are, and what the model computes for each token.</p>
     </div>
 

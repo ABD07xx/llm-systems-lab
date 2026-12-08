@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory math — LLM Systems Lab</title>
+<meta name="description" content="Lesson 0.3: how much GPU memory a model really needs, and how many conversations one GPU can hold at once.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,200..900;1,8..60,200..900&display=swap">
+<link rel="stylesheet" href="../assets/lab.css">
+<script src="../assets/lab.js"></script>
+<script src="../assets/data.js" defer></script>
+<script src="../assets/widgets.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to the lesson</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../index.html">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"/><path d="M9 2v3M12 2v3M15 2v3M9 19v3M12 19v3M15 19v3M2 9h3M2 12h3M2 15h3M19 9h3M19 12h3M19 15h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      LLM Systems Lab
+    </a>
+    <span class="topbar-spacer"></span>
+    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-controls="rail">Contents</button>
+    <button type="button" data-theme-toggle>Dark mode</button>
+  </div>
+</header>
+
+<div class="layout">
+
+  <nav class="rail" id="rail" aria-label="Course contents">
+    <h2>Phase 0: Foundations</h2>
+    <ol>
+      <li><a href="01-gpu-anatomy.html"><span class="num">0.1</span>GPU anatomy</a></li>
+      <li><a href="02-inside-a-transformer.html"><span class="num">0.2</span>Inside a transformer</a></li>
+      <li><a href="03-memory-math.html" aria-current="page"><span class="num">0.3</span>Memory math</a></li>
+      <li><a href="04-how-gpus-talk.html"><span class="num">0.4</span>How GPUs talk to each other</a></li>
+    </ol>
+    <h2>On this page</h2>
+    <ol data-spy>
+      <li><a href="#bytes"><span class="num">1</span>Bytes per number</a></li>
+      <li><a href="#weights"><span class="num">2</span>How big are the weights?</a></li>
+      <li><a href="#gib"><span class="num">3</span>Two kinds of gigabyte</a></li>
+      <li><a href="#sharing"><span class="num">4</span>What shares GPU memory</a></li>
+      <li><a href="#kv-size"><span class="num">5</span>The KV cache, per token</a></li>
+      <li><a href="#how-many"><span class="num">6</span>How many conversations fit?</a></li>
+      <li><a href="#paging"><span class="num">7</span>Reserving versus paging</a></li>
+      <li><a href="#kv-reads"><span class="num">8</span>The KV cache slows every step</a></li>
+      <li><a href="#fine-tuning"><span class="num">9</span>Memory for fine-tuning</a></li>
+      <li><a href="#check-yourself"><span class="num">10</span>Check yourself</a></li>
+      <li><a href="#takeaways"><span class="num"></span>Key takeaways</a></li>
+      <li><a href="#glossary"><span class="num"></span>Glossary</a></li>
+      <li><a href="#sources"><span class="num"></span>Sources</a></li>
+    </ol>
+  </nav>
+
+  <main id="content" class="lesson">
+
+    <p class="crumbs"><a href="../index.html">Course</a> / Phase 0: Foundations / Lesson 0.3</p>
+    <h1>Memory math</h1>
+    <p class="lead">How much GPU memory does a model really need, and how many conversations can one GPU hold at once?</p>
+    <dl class="meta">
+      <div><dt>Reading time</dt><dd>about 35 minutes</dd></div>
+      <div><dt>You need</dt><dd><a href="01-gpu-anatomy.html">Lesson 0.1</a> and <a href="02-inside-a-transformer.html">Lesson 0.2</a></dd></div>
+      <div><dt>Running example</dt><dd>Qwen3-8B on an A30 (24 GB)</dd></div>
+    </dl>
+
+    <p>Lesson 0.1 asked how fast a GPU can run a model. This lesson asks whether the model fits, and how much room is left once it does. That leftover room decides how many people one GPU can serve at once and how long their conversations can be, and it explains why serving engines like vLLM are built the way they are. By the end you will be able to predict the numbers vLLM prints when it starts, before you ever start it.</p>
+
+    <p><strong>Make a guess before you start.</strong> Lesson 0.1 found that an A30 running Qwen3-8B keeps speeding up with batching until about 177 users. How many people, each in a conversation 4,096 tokens long, can it actually hold in memory at once: about 177, about 40, or about 10? The answer is in Section 6.</p>
+
+    <figure class="panel wide" aria-labelledby="hero-title">
+      <p class="panel-title" id="hero-title">Where an A30's memory goes, serving Qwen3-8B</p>
+      <p class="panel-sub">The whole bar is the A30's 24 GiB. Each part is worked out in the sections shown.</p>
+      <div class="membar" aria-hidden="true">
+        <span class="mb-weights" style="flex-basis:63.568%"></span>
+        <span class="mb-over" style="flex-basis:10.417%"></span>
+        <span class="mb-kv" style="flex-basis:26.015%"></span>
+      </div>
+      <div class="mb-axis" aria-hidden="true"><span>0</span><span>24 GiB</span></div>
+      <ul class="mb-key">
+        <li><span class="key-swatch mem"></span><span><span class="mb-name">Weights</span> <span class="mb-num">15.3 GiB</span><span class="mb-note">The model itself, shared by every user. <a href="#weights">Section 2</a></span></span></li>
+        <li><span class="key-swatch over"></span><span><span class="mb-name">Overhead</span> <span class="mb-num">2.5 GiB</span><span class="mb-note">Working memory and the software's own needs. Our estimate. <a href="#sharing">Section 4</a></span></span></li>
+        <li><span class="key-swatch kv"></span><span><span class="mb-name">KV cache</span> <span class="mb-num">6.2 GiB</span><span class="mb-note">Every conversation's keys and values: about 45,500 tokens. <a href="#kv-size">Sections 5–8</a></span></span></li>
+      </ul>
+    </figure>
+
+    <!-- ============================================================ 1 -->
+    <h2 id="bytes"><span class="pad">1</span>Bytes per number</h2>
+
+    <p>Every weight is a number, and every number takes memory. How much depends on the <span class="term" title="The way a number is stored in bits. More bits keep more digits; fewer bits take less memory.">number format</span>. Four formats matter in this course:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Format</th><th class="n">Bits</th><th class="n">Bytes per number</th><th>Where you meet it</th></tr></thead>
+        <tbody>
+          <tr><td>FP32</td><td class="n">32</td><td class="n">4</td><td>The master copy of the weights during training (Section 9)</td></tr>
+          <tr class="highlight"><td>BF16</td><td class="n">16</td><td class="n">2</td><td>How Qwen3 is released, and the default for serving</td></tr>
+          <tr><td>FP8</td><td class="n">8</td><td class="n">1</td><td>Smaller weights for serving</td></tr>
+          <tr><td>4-bit</td><td class="n">4</td><td class="n">about 0.52</td><td>Even smaller weights for serving, and for fine-tuning with QLoRA</td></tr>
+        </tbody>
+        <caption>Qwen's own 4-bit release (a format called AWQ) also stores a 16-bit scale and a 4-bit offset for every group of 128 weights, so a weight takes 4.16 bits on average: 0.52 bytes.</caption>
+      </table>
+    </div>
+
+    <p><strong>BF16</strong> ("brain floating point") keeps the same range of sizes as FP32, from tiny to huge, but with fewer significant digits. Models tolerate that well, which is why they are trained and released in it.</p>
+
+    <p>Squeezing weights into fewer bits is called <span class="term" title="Storing weights in fewer bits than they were trained in, by rounding each one to a small set of values plus a scale factor.">quantization</span>. Each weight is rounded to one of a small set of values (an 8-bit format has 256 of them, a 4-bit format only 16), and a scale factor per group of weights stretches them back to roughly the right size.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: rounding a distance</p>
+      <p>A marathon is 42.195 km. Written as 42.2 km it takes fewer digits and is just as useful. Written as "about 40 km" it is shorter still, but now noticeably off. Quantization makes the same trade: fewer digits per weight for a little accuracy. Careful methods keep the loss small, especially at 8 bits.</p>
+    </aside>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Fewer bytes help twice</p>
+      <p>Smaller weights take less memory. And from Lesson 0.1, decode speed is set by the bytes read per token, so halving the bytes roughly halves the reading time too. One catch: FP8 math needs a newer GPU (an L4, H100 or H200). On an A30 or A100, FP8 and 4-bit weights are usually widened back to BF16 just before the math. Memory and reading shrink; the math does not.</p>
+    </aside>
+
+    <!-- ============================================================ 2 -->
+    <h2 id="weights"><span class="pad">2</span>How big are the weights?</h2>
+
+    <p>In BF16 the answer is one multiplication: Qwen3-8B has 8.19 billion parameters × 2 bytes = <strong>16.4 GB</strong>.</p>
+
+    <p>Quantized releases add a twist. Lesson 0.2 found two big vocabulary tables in Qwen3-8B: the input embedding table and the output layer, 1.24 billion parameters together. Qwen's own FP8 and 4-bit releases shrink only the 36 layers and <strong>keep both tables in 16-bit</strong>. That is a common choice: the 4-bit loader used for QLoRA (Section 9) also leaves both tables alone. So:</p>
+
+<pre><code>size = layer parameters × bytes per weight  +  table parameters × 2 bytes
+
+FP8:    6.95 billion × 1     +  1.245 billion × 2  =  6.95 + 2.49  =  9.44 GB
+4-bit:  6.95 billion × 0.52  +  1.245 billion × 2  =  3.61 + 2.49  =  6.10 GB</code></pre>
+
+    <p>The prediction can be checked against the real files on Hugging Face:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model</th><th class="n">BF16</th><th class="n">FP8</th><th class="n">4-bit</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen3-8B, predicted</td><td class="n">16.4 GB</td><td class="n">9.44 GB</td><td class="n">6.10 GB</td></tr>
+          <tr class="highlight"><td>Qwen3-8B, real files</td><td class="n">16.4 GB</td><td class="n">9.44 GB</td><td class="n">6.10 GB</td></tr>
+          <tr><td>Qwen3-32B, predicted</td><td class="n">65.5 GB</td><td class="n">34.3 GB</td><td class="n">19.3 GB</td></tr>
+          <tr class="highlight"><td>Qwen3-32B, real files</td><td class="n">65.5 GB</td><td class="n">34.3 GB</td><td class="n">19.3 GB</td></tr>
+        </tbody>
+        <caption>Real files: total size of the weight files in Qwen's BF16, FP8 and AWQ (4-bit) repositories for each model, read 2026-12-08.</caption>
+      </table>
+    </div>
+
+    <p>Every prediction matches to three digits. Notice that 4-bit is <em>not</em> a quarter of BF16: in Qwen3-8B's 4-bit release, the 16-bit tables are 41% of the file.</p>
+
+    <!-- ============================================================ 3 -->
+    <h2 id="gib"><span class="pad">3</span>A trap: two kinds of gigabyte</h2>
+
+    <aside class="callout trap">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l8 14.5H2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 8v4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.6" r="1.1" fill="currentColor"/></svg>GB and GiB are different sizes</p>
+      <p>A <strong>GB</strong> is 1,000,000,000 bytes. A <strong>GiB</strong> ("gibibyte") is 2<sup>30</sup> = 1,073,741,824 bytes, 7.4% more. Model files and bandwidth are quoted in GB. Memory chips are built in binary sizes, so the A30's "24 GB" of memory is really <strong>24 GiB</strong>. And the tools you will use, <code>nvidia-smi</code> and vLLM, report memory in MiB and GiB.</p>
+    </aside>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Quantity</th><th class="n">In GB</th><th class="n">In GiB</th></tr></thead>
+        <tbody>
+          <tr class="highlight"><td>Qwen3-8B weights, BF16</td><td class="n">16.4</td><td class="n">15.3</td></tr>
+          <tr><td>A30 memory</td><td class="n">25.8</td><td class="n">24</td></tr>
+          <tr><td>A100 80GB and H100 memory</td><td class="n">85.9</td><td class="n">80</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: the shrinking hard drive</p>
+      <p>A drive sold as 1 TB shows up in Windows as 931 GB. Nothing is missing: the box counts in powers of ten, while Windows counts in powers of two and still writes "GB".</p>
+    </aside>
+
+    <p>Lesson 0.1 compared 16.4 GB of weights with the A30's 24, which was slightly pessimistic. From here on, <strong>memory sizes are in GiB</strong>. Data moved per second stays in GB/s, because that is how bandwidth is quoted. The card itself should report a little less than 24 GiB, because the driver keeps some for itself; Section 4 counts that as overhead, and Phase 1 reads the true figure from <code>nvidia-smi</code>.</p>
+
+    <!-- ============================================================ 4 -->
+    <h2 id="sharing"><span class="pad">4</span>What shares GPU memory</h2>
+
+    <p>While a model is being served, three things live in GPU memory:</p>
+    <ul>
+      <li><strong>Weights.</strong> The model itself, loaded once and shared by every user.</li>
+      <li><strong>The KV cache.</strong> Every conversation's keys and values (Lesson 0.2). It grows with every token.</li>
+      <li><strong>Overhead.</strong> Everything else: the <span class="term" title="Intermediate results of the step being computed, such as the 12,288 numbers each token holds inside a Qwen3-8B MLP. They are thrown away when the step ends.">activations</span> of the step being computed, pre-recorded GPU work called <span class="term" title="A recording of a whole step's GPU work that can be replayed in one go, which saves time launching each piece separately. Recordings take some memory.">CUDA graphs</span>, the CUDA software's own memory, and the driver's share.</li>
+    </ul>
+
+    <p>A serving engine sizes the KV cache last. vLLM 0.35, the current version as this is written, works like this when it starts:</p>
+    <ol>
+      <li>Load the weights.</li>
+      <li>Run a few warm-up steps at its largest batch, and record its CUDA graphs. This measures the overhead.</li>
+      <li>Give <strong>everything left</strong> to the KV cache, and print how much that is.</li>
+    </ol>
+    <p>By default it uses the whole GPU. The <code>--gpu-memory-utilization</code> setting caps its share, which matters when two programs share one GPU. (Where this newer method is not supported, vLLM estimates instead and uses at most 92% of the GPU by default.)</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a hotel</p>
+      <p>The building's fixed parts (lobby, kitchen, lifts) are the weights. Corridors and staff rooms are the overhead. Whatever floor space is left becomes guest rooms: the KV cache. The number of rooms, not the size of the kitchen, decides how many guests can stay at once.</p>
+    </aside>
+
+    <p><strong>The overhead can't be worked out exactly on paper.</strong> It depends on the batch size, the software version and the GPU. This lesson assumes <strong>2.5 GiB</strong>, a round guess. The widget in Section 6 lets you change it, and in Phase 1 you replace it with the real figure: vLLM prints the memory it gives the KV cache as soon as it starts.</p>
+
+    <!-- ============================================================ 5 -->
+    <h2 id="kv-size"><span class="pad">5</span>The KV cache, per token and per conversation</h2>
+
+    <p>Lesson 0.2 worked out the KV cache for one token: every layer stores a key and a value for each key-value head.</p>
+
+<pre><code>KV cache per token = 2 (key and value) × layers × KV heads × head size × 2 bytes
+Qwen3-8B:            2 × 36 × 8 × 128 × 2 = 147,456 bytes = 144 KiB</code></pre>
+
+    <p>A conversation's KV cache is that × its length in tokens, counting everything so far: system prompt, every message and every reply.</p>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Model</th><th class="n">Layers</th><th class="n">KV heads × size</th><th class="n">Per token</th><th class="n">4,096 tokens</th><th class="n">40,960 tokens</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen3-0.6B</td><td class="n">28</td><td class="n">8 × 128</td><td class="n">112 KiB</td><td class="n">0.44 GiB</td><td class="n">4.4 GiB</td></tr>
+          <tr class="highlight"><td>Qwen3-8B</td><td class="n">36</td><td class="n">8 × 128</td><td class="n">144 KiB</td><td class="n">0.56 GiB</td><td class="n">5.6 GiB</td></tr>
+          <tr><td>Qwen3-32B</td><td class="n">64</td><td class="n">8 × 128</td><td class="n">256 KiB</td><td class="n">1.0 GiB</td><td class="n">10.0 GiB</td></tr>
+        </tbody>
+        <caption>40,960 tokens is the longest conversation Qwen3's configuration allows by default (Section 6).</caption>
+      </table>
+    </div>
+
+    <p>Look at the first two rows. Qwen3-0.6B is 14 times smaller than Qwen3-8B, yet its KV cache per token is 78% as big. The weights grow with the hidden size and the MLP width; the KV cache depends only on <strong>layers × KV heads × head size</strong>, and all three models use 8 KV heads of 128. For the small model this flips the usual picture: one 40,960-token conversation needs 4.4 GiB of KV cache, four times its 1.1 GiB of weights.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: the minutes again</p>
+      <p>Lesson 0.2 compared the KV cache to the minutes of a meeting. Every token adds one line to the minutes, in each of the 36 layers' notebooks. Lines are always the same size, so the minutes grow in a straight line with the conversation.</p>
+    </aside>
+
+    <!-- ============================================================ 6 -->
+    <h2 id="how-many"><span class="pad">6</span>How many conversations fit?</h2>
+
+    <p>Now the pieces combine. For Qwen3-8B in BF16 on an A30:</p>
+
+<pre><code>KV cache room = 24 GiB − 15.256 GiB weights − 2.5 GiB overhead = 6.244 GiB
+tokens        = 6.244 GiB ÷ 144 KiB = 6,547,000 KiB ÷ 144  ≈ 45,500 tokens
+conversations = 45,500 ÷ 4,096 = 11.1, so 11 whole conversations</code></pre>
+
+    <p>So the answer to the opening guess is <strong>about 10, not 177</strong>. Lesson 0.1's 177 users would get about 257 tokens each, barely a paragraph. Memory, not compute, is what caps the batch here. On an H100, the roughly 295 users of Lesson 0.1's fourth question would get about 1,500 tokens each.</p>
+
+    <figure class="panel wide" data-widget="memory-fill" id="memory-fill" aria-labelledby="mf-title">
+      <p class="panel-title" id="mf-title">Fill the GPU</p>
+      <p class="panel-sub">Pick a GPU, a model and a weight format. The KV cache gets whatever memory is left.</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>GPU</legend>
+          <div class="chips">
+            <input type="radio" name="mf-gpu" id="mf-a30" value="a30" checked><label for="mf-a30">A30</label>
+            <input type="radio" name="mf-gpu" id="mf-a100" value="a100"><label for="mf-a100">A100 80GB</label>
+            <input type="radio" name="mf-gpu" id="mf-h100" value="h100"><label for="mf-h100">H100</label>
+            <input type="radio" name="mf-gpu" id="mf-h200" value="h200"><label for="mf-h200">H200</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Model</legend>
+          <div class="chips">
+            <input type="radio" name="mf-model" id="mf-06b" value="qwen3-0.6b"><label for="mf-06b">Qwen3-0.6B</label>
+            <input type="radio" name="mf-model" id="mf-8b" value="qwen3-8b" checked><label for="mf-8b">Qwen3-8B</label>
+            <input type="radio" name="mf-model" id="mf-32b" value="qwen3-32b"><label for="mf-32b">Qwen3-32B</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Weights</legend>
+          <div class="chips">
+            <input type="radio" name="mf-prec" id="mf-bf16" value="bf16" checked><label for="mf-bf16">BF16</label>
+            <input type="radio" name="mf-prec" id="mf-fp8" value="fp8"><label for="mf-fp8">FP8</label>
+            <input type="radio" name="mf-prec" id="mf-int4" value="int4"><label for="mf-int4">4-bit</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Overhead (your guess)</legend>
+          <div class="chips">
+            <input type="radio" name="mf-over" id="mf-o1" value="1"><label for="mf-o1">1 GiB</label>
+            <input type="radio" name="mf-over" id="mf-o25" value="2.5" checked><label for="mf-o25">2.5 GiB</label>
+            <input type="radio" name="mf-over" id="mf-o4" value="4"><label for="mf-o4">4 GiB</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="control" style="margin-bottom:18px">
+        <label for="mf-len">Each conversation</label>
+        <div class="slider-row">
+          <input type="range" id="mf-len" min="100" max="150" step="1" value="120" aria-valuetext="4,096 tokens">
+          <span class="slider-value" data-val="len">4,096 tokens</span>
+        </div>
+      </div>
+      <div data-out="fits">
+        <div class="membar" aria-hidden="true">
+          <span class="mb-weights" data-seg="weights" style="flex-basis:63.568%"></span>
+          <span class="mb-over" data-seg="over" style="flex-basis:10.417%"></span>
+          <span class="mb-kv" data-seg="kv" style="flex-basis:26.015%"></span>
+        </div>
+        <div class="mb-axis" aria-hidden="true"><span>0</span><span data-val="cap">24 GiB</span></div>
+        <ul class="mb-key">
+          <li><span class="key-swatch mem"></span><span><span class="mb-name">Weights</span> <span class="mb-num" data-val="weights">15.3 GiB</span></span></li>
+          <li><span class="key-swatch over"></span><span><span class="mb-name">Overhead</span> <span class="mb-num" data-val="over">2.5 GiB</span></span></li>
+          <li><span class="key-swatch kv"></span><span><span class="mb-name">KV cache</span> <span class="mb-num" data-val="kv">6.2 GiB</span></span></li>
+        </ul>
+        <dl class="stats">
+          <div class="stat"><dt>KV cache room</dt><dd data-val="room">6.2 GiB</dd></div>
+          <div class="stat"><dt>Tokens that fit</dt><dd data-val="tokens">45,500</dd></div>
+          <div class="stat"><dt>Conversations at once</dt><dd data-val="convs">11</dd></div>
+          <div class="stat"><dt>KV cache per token</dt><dd data-val="pertok">144 KiB</dd></div>
+        </dl>
+        <p class="widget-verdict" data-out="verdict"><strong>11 conversations of 4,096 tokens fit at once.</strong> vLLM would start with its default maximum length of 40,960 tokens: one conversation that long needs 5.6 GiB.</p>
+      </div>
+      <p class="widget-warning" data-out="nofit" hidden></p>
+      <p class="widget-note">Planning numbers, not measurements: spec-sheet memory read as GiB, the overhead you picked, a KV cache in BF16, and 4-bit sizes that include their scale factors. Phase 1 checks them against vLLM's own report.</p>
+    </figure>
+
+    <p>Three things to try:</p>
+    <ul>
+      <li><strong>Switch the weights to 4-bit.</strong> Qwen3-8B shrinks to 5.7 GiB, and the A30 now holds 28 conversations of 4,096 tokens instead of 11. On a small GPU, quantizing the weights is mostly a way to make room for more conversations.</li>
+      <li><strong>Switch to an H100.</strong> With 80 GiB, the same model leaves 62.2 GiB for the KV cache: 110 conversations. On big GPUs, most of the memory is KV cache.</li>
+      <li><strong>Switch to Qwen3-32B.</strong> In BF16 it needs 61.0 GiB: it fits an 80 GiB GPU with room for 16 conversations, but not an A30. Even in 4-bit, one A30 holds only about 14,300 tokens of its KV cache.</li>
+    </ul>
+
+    <aside class="callout trap">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l8 14.5H2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 8v4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.6" r="1.1" fill="currentColor"/></svg>Will vLLM even start?</p>
+      <p>When it starts, vLLM checks that at least <strong>one conversation of the maximum length</strong> fits in the KV cache, and refuses to start if not. Unless you say otherwise, the maximum comes from the model's configuration: 40,960 tokens for Qwen3. That is more than the 32,768-token native context quoted in Lesson 0.2, because Qwen sets aside room for a 32,768-token reply plus an 8,192-token prompt. For Qwen3-8B, one such conversation needs 5.6 GiB.</p>
+      <ul>
+        <li><strong>Qwen3-8B on an A30:</strong> 6.2 GiB of room, so it starts, just. With 4 GiB of overhead instead of 2.5 it would refuse. Try it in the widget: this is a real prediction for Phase 1 to test.</li>
+        <li><strong>Qwen3-32B in 4-bit on an A30:</strong> 3.5 GiB of room against 10 GiB needed. It refuses for any sensible overhead.</li>
+      </ul>
+      <p>The fix is to lower the maximum, for example <code>--max-model-len 8192</code>. Its error message even estimates the largest length that would fit.</p>
+    </aside>
+
+    <!-- ============================================================ 7 -->
+    <h2 id="paging"><span class="pad">7</span>Reserving versus paging</h2>
+
+    <p>A server never knows how long a conversation will get. The simplest plan is to <strong>reserve the maximum</strong> for every conversation as soon as it arrives: 40,960 tokens, 5.6 GiB each. On the A30 that means room for exactly one conversation, even if it only ever uses a few hundred tokens. Memory reserved but never used is wasted.</p>
+
+    <p>vLLM's answer is <span class="term" title="vLLM's method of storing the KV cache in small fixed-size blocks that are handed out as a conversation grows, instead of one big reserved region.">PagedAttention</span>. It cuts the KV cache into small blocks of a fixed number of tokens (64 by default in vLLM 0.35) and hands a conversation a new block only when it fills its last one. Blocks don't need to sit next to each other in memory, so any block that comes back can be reused at once. A conversation wastes at most part of its last block.</p>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: tables in a restaurant</p>
+      <p>Reserving is a restaurant that sets a 12-seat table for every party, in case more friends turn up. Most seats stay empty and the queue outside grows. Paging seats every party at a small table and pushes another table over when the party actually grows.</p>
+    </aside>
+
+    <p>Say the conversations on our A30 average 1,000 tokens. Reserving fits <strong>one</strong>. Paging gives each one 16 blocks of 64 tokens, so the 45,500 tokens of room hold <strong>about 44</strong>. The paper that introduced PagedAttention reported near-zero waste in KV cache memory and 2 to 4 times the throughput of earlier serving systems at the same latency.</p>
+
+    <p>Two more things fall out of blocks:</p>
+    <ul>
+      <li><strong>Sharing.</strong> Conversations that begin with the same text, such as a shared system prompt, can point to the same blocks instead of storing copies. vLLM calls this <span class="term" title="Reusing the KV cache blocks of text that several conversations start with, instead of computing and storing them again.">prefix caching</span>.</li>
+      <li><strong>Running out.</strong> Conversations keep growing after they start. If no block is left for one of them, vLLM pauses the most recently started conversation, releases its blocks, and later rebuilds its KV cache with a fresh prefill. This is called <span class="term" title="Pausing a running request to release its KV cache blocks when memory runs out. The request is resumed later by recomputing its cache.">preemption</span>. Requests still finish, only later; Phase 4 shows how to spot it happening.</li>
+    </ul>
+
+    <!-- ============================================================ 8 -->
+    <h2 id="kv-reads"><span class="pad">8</span>The KV cache slows every step</h2>
+
+    <p>Lesson 0.1's decode step read only the weights. In fact, each new token's attention looks at the keys and values of every earlier token in its conversation (Lesson 0.2). So every decode step reads <strong>the weights once, plus the KV cache of every conversation in the batch</strong>:</p>
+
+<pre><code>step time, at best = (weights + all users' KV caches) ÷ bandwidth
+
+A30, 11 users × 4,096 tokens:
+  KV cache = 11 users × 4,096 tokens × 147,456 bytes (144 KiB) = 6.64 GB
+  step     = (15.1 GB + 6.64 GB) ÷ 933 GB/s = 23.3 ms   (16.2 ms with weights alone)</code></pre>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Why batching can't share these reads</p>
+      <p>Batching works because the weights are read once and used by every user in the batch. A KV cache belongs to one conversation, so it is used only by that conversation's token. For every byte of KV cache read, attention does only about 4 FLOPs (with Qwen3-8B's four query heads per KV head). That is far below the A30's ridge point of 177 FLOPs per byte, so reading the KV cache is memory-bound <em>at any batch size</em>.</p>
+    </aside>
+
+    <figure class="panel wide" data-widget="step-reads" data-model="qwen3-8b" data-overhead="2.5" id="step-reads" aria-labelledby="sr-title">
+      <p class="panel-title" id="sr-title">What each decode step reads: Qwen3-8B</p>
+      <p class="panel-sub">The weights once, plus every user's KV cache. Each new GPU or length starts with as many users as fit in memory; then drag the slider.</p>
+      <div class="controls">
+        <fieldset class="control">
+          <legend>GPU</legend>
+          <div class="chips">
+            <input type="radio" name="sr-gpu" id="sr-a30" value="a30" checked><label for="sr-a30">A30</label>
+            <input type="radio" name="sr-gpu" id="sr-a100" value="a100"><label for="sr-a100">A100 80GB</label>
+            <input type="radio" name="sr-gpu" id="sr-h100" value="h100"><label for="sr-h100">H100</label>
+            <input type="radio" name="sr-gpu" id="sr-h200" value="h200"><label for="sr-h200">H200</label>
+          </div>
+        </fieldset>
+        <fieldset class="control">
+          <legend>Each conversation</legend>
+          <div class="chips">
+            <input type="radio" name="sr-len" id="sr-2k" value="2048"><label for="sr-2k">2,048 tokens</label>
+            <input type="radio" name="sr-len" id="sr-4k" value="4096" checked><label for="sr-4k">4,096</label>
+            <input type="radio" name="sr-len" id="sr-16k" value="16384"><label for="sr-16k">16,384</label>
+            <input type="radio" name="sr-len" id="sr-32k" value="32768"><label for="sr-32k">32,768</label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="control" style="margin-bottom:18px">
+        <label for="sr-users">Users in the batch</label>
+        <div class="slider-row stack">
+          <input type="range" id="sr-users" min="1" max="11" step="1" value="11" aria-valuetext="11 users (the most that fit)">
+          <span class="slider-value" data-val="users">11 users (the most that fit)</span>
+        </div>
+      </div>
+      <div class="membar" aria-hidden="true">
+        <span class="mb-weights" data-seg="weights" style="flex-basis:69.496%"></span>
+        <span class="mb-kv" data-seg="kv" style="flex-basis:30.504%"></span>
+      </div>
+      <ul class="mb-key two">
+        <li><span class="key-swatch mem"></span><span><span class="mb-name">Weights read</span> <span class="mb-num" data-val="wread">15.1 GB</span></span></li>
+        <li><span class="key-swatch kv"></span><span><span class="mb-name">KV cache read</span> <span class="mb-num" data-val="kvread">6.64 GB</span></span></li>
+      </ul>
+      <dl class="stats">
+        <div class="stat"><dt>Read per step</dt><dd><span data-val="total">21.8</span> <small>GB</small></dd></div>
+        <div class="stat"><dt>Step time, at best</dt><dd><span data-val="step">23.3</span> <small>ms</small></dd></div>
+        <div class="stat"><dt>Each user</dt><dd><span data-val="each">~43</span> <small>tokens/s</small></dd></div>
+        <div class="stat"><dt>All users together</dt><dd><span data-val="all">~471</span> <small>tokens/s</small></dd></div>
+      </dl>
+      <p class="widget-verdict" data-out="verdict"><strong>The KV cache is 31% of what each step reads.</strong> Ignoring it, as Lesson 0.1's batching explorer does, would predict 16.2 ms per step and ~678 tokens/s in total.</p>
+      <p class="widget-note">Qwen3-8B in BF16, 2.5 GiB of overhead. "At best" assumes the full rated bandwidth, as in Lesson 0.1. The math, attention included, never needs more than 29% of the reading time at any setting here, so reading sets the pace.</p>
+    </figure>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>GPU, full batch</th><th class="n">Users × tokens</th><th class="n">Weights read</th><th class="n">KV cache read</th><th class="n">Step, at best</th><th class="n">All users</th><th class="n">Ignoring the KV cache</th></tr></thead>
+        <tbody>
+          <tr><td>A30</td><td class="n">11 × 4,096</td><td class="n">15.1 GB</td><td class="n">6.64 GB</td><td class="n">23.3 ms</td><td class="n">~471 tokens/s</td><td class="n">~678 tokens/s</td></tr>
+          <tr class="highlight"><td>H100</td><td class="n">110 × 4,096</td><td class="n">15.1 GB</td><td class="n">66.4 GB</td><td class="n">24.4 ms</td><td class="n">~4,520 tokens/s</td><td class="n">~24,300 tokens/s</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>On a full H100 the KV cache is 81% of what each step reads, and the real ceiling is about <strong>5 times lower</strong> than the weights-only estimate. This is the bend in the batching line that Lesson 0.1 warned about. On the small A30 the effect is milder, because memory runs out before the KV cache can grow large.</p>
+
+    <p>Two levers shrink both the memory and the reads. <strong>Grouped-query attention</strong> (Lesson 0.2) already cut them by four. A KV cache stored in FP8 instead of BF16 halves them again (vLLM's <code>--kv-cache-dtype fp8</code>), at some risk to accuracy.</p>
+
+    <!-- ============================================================ 9 -->
+    <h2 id="fine-tuning"><span class="pad">9</span>Memory for fine-tuning</h2>
+
+    <p>Serving only reads the weights. Training changes them, and for every weight it changes it keeps far more than the weight itself. The usual setup, mixed-precision training with the Adam optimizer, keeps:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Per trained parameter</th><th class="n">Bytes</th></tr></thead>
+        <tbody>
+          <tr><td>The weight, in BF16</td><td class="n">2</td></tr>
+          <tr><td>Its <span class="term" title="How much, and in which direction, each weight should change to reduce the error on the current examples.">gradient</span>, in BF16</td><td class="n">2</td></tr>
+          <tr><td>A master copy of the weight, in FP32</td><td class="n">4</td></tr>
+          <tr><td><span class="term" title="Running averages the Adam optimizer keeps for each weight: one of recent gradients, one of their squares.">Optimizer state</span>: Adam's two running averages, in FP32</td><td class="n">8</td></tr>
+          <tr class="highlight"><td><strong>Total</strong></td><td class="n"><strong>16</strong></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Fully fine-tuning Qwen3-8B therefore needs 8.19 billion × 16 bytes = 131 GB = <strong>122 GiB</strong>, before counting any activations. That is more than an A100 or H100 holds.</p>
+
+    <p><span class="term" title="Low-Rank Adaptation: freeze the model's weights and train small extra matrices (adapters) added beside them.">LoRA</span> avoids this. It freezes the model's weights and trains small extra matrices, called <strong>adapters</strong>, beside each weight matrix. Beside a 4,096 × 4,096 matrix, an adapter of rank 16 is a 4,096 × 16 matrix and a 16 × 4,096 matrix: 131,072 numbers instead of 16.8 million. Across all seven matrices in all 36 layers that is 43.6 million parameters, 0.53% of the model, and only they need the 16 bytes. <span class="term" title="Quantized LoRA: LoRA with the frozen weights stored in 4-bit, so they take about a quarter of the memory.">QLoRA</span> goes one step further and stores the frozen weights in 4-bit.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Method</th><th class="n">Qwen3-8B</th><th class="n">Qwen3-32B</th></tr></thead>
+        <tbody>
+          <tr><td>Full fine-tuning: 16 bytes per parameter</td><td class="n">122 GiB</td><td class="n">488 GiB</td></tr>
+          <tr><td>LoRA: BF16 weights + adapters</td><td class="n">15.9 GiB</td><td class="n">63.0 GiB</td></tr>
+          <tr class="highlight"><td>QLoRA: 4-bit weights + adapters</td><td class="n">6.3 GiB</td><td class="n">20.0 GiB</td></tr>
+        </tbody>
+        <caption>Adapters of rank 16 on every weight matrix: 43.6 million parameters for Qwen3-8B and 134 million for Qwen3-32B, at 16 bytes each. QLoRA's 4-bit format, like Qwen's, keeps the vocabulary tables in 16-bit. Activations are not included.</caption>
+      </table>
+    </div>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: sticky notes</p>
+      <p>Full fine-tuning is reprinting a whole textbook with your corrections, and keeping three drafts of every page while you work. LoRA leaves the book as it is and puts your corrections on sticky notes. QLoRA does the same with a pocket edition of the book.</p>
+    </aside>
+
+    <p>The table leaves out <strong>activations</strong>, and training has many more of them than serving: every layer's intermediate results are kept until the backward pass uses them. How much depends on the batch size and sequence length, so Phase 3 measures it rather than guessing. A common trick, <span class="term" title="Keeping only some activations during training and recomputing the rest when the backward pass needs them: less memory, more math.">gradient checkpointing</span>, keeps only a few and recomputes the rest.</p>
+
+    <p>So QLoRA puts Qwen3-8B on one A30 with plenty of room. Qwen3-32B with QLoRA needs 20 GiB before activations, leaving about 4 GiB on a 24 GiB card. That is tight, and it is one reason to spread fine-tuning across two GPUs, as Phase 3 does, so that each holds only part of the model.</p>
+
+    <!-- ============================================================ 10 -->
+    <h2 id="check-yourself"><span class="pad">10</span>Check yourself</h2>
+
+    <p>Predict first, then open the answer.</p>
+
+    <div class="question">
+      <p><strong>Q1.</strong> A quarter of Qwen3-8B's 16.4 GB is 4.1 GB. Why is its 4-bit release 6.10 GB?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Two reasons. The vocabulary tables, 1.245 billion parameters, stay in 16-bit: 2.49 GB on their own. And every group of 128 weights also stores a scale and an offset, so a "4-bit" weight takes 4.16 bits on average.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q2.</strong> Why does Qwen3-0.6B need almost as much KV cache per token as Qwen3-8B, although it is 14 times smaller?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>The KV cache depends only on layers × KV heads × head size. Both models have 8 KV heads of 128; the small model has 28 layers against 36. So it needs 28/36 = <strong>78%</strong> as much: 112 KiB against 144 KiB. Its small hidden size and MLP only shrink the weights.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q3.</strong> Keep Qwen3-8B in BF16 on the A30, but store the KV cache in FP8 (1 byte per number). How many 4,096-token conversations fit now?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>The room is still 6.244 GiB (6,547,000 KiB), but each token now needs 72 KiB instead of 144. 6,547,000 ÷ 72 ≈ 90,900 tokens, or <strong>22 conversations</strong>: twice as many.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q4.</strong> Users' conversations on the A30 average 500 tokens, and the maximum is 40,960. How many fit if the server reserves the maximum for each? With paging in blocks of 64 tokens?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Reserving: 45,500 ÷ 40,960 = <strong>1</strong>. Paging: each conversation takes 8 blocks (512 tokens), and the room holds 710 blocks, so <strong>88 conversations</strong>.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q5.</strong> Batching lets every user share one read of the weights. Why doesn't it do the same for the KV cache?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>The weights are shared: one read serves every user in the batch. Each KV cache belongs to one conversation, so a bigger batch means more KV cache to read, in proportion. Each byte read supports only about 4 FLOPs of attention math.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q6.</strong> Why can't you fully fine-tune Qwen3-8B on one 80 GiB GPU, when its weights take only 15.3 GiB?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Training keeps about 16 bytes per parameter, not 2: the weights, their gradients, an FP32 master copy and Adam's two running averages. 8.19 billion × 16 bytes = 131 GB = <strong>122 GiB</strong>, before any activations.</p>
+      </div></details>
+    </div>
+
+    <!-- ============================================================ wrap-up -->
+    <h2 id="takeaways">Key takeaways</h2>
+    <ul class="takeaways">
+      <li>Weight memory = parameters × bytes per number. Quantized releases usually keep the vocabulary tables in 16-bit, so 4-bit is not a quarter of BF16.</li>
+      <li>GPU memory comes in <strong>GiB</strong>: the A30 has 24 GiB, and Qwen3-8B's 16.4 GB of weights are 15.3 GiB.</li>
+      <li>A serving engine gives the KV cache <strong>whatever is left</strong> after the weights and the overhead, and that room decides how many conversations fit.</li>
+      <li>The KV cache per token depends on <strong>layers × KV heads × head size</strong>, not on parameter count: 144 KiB for Qwen3-8B.</li>
+      <li>An A30 with Qwen3-8B holds about 45,500 tokens: <strong>11 conversations of 4,096 tokens</strong>, far below the 177 users batching alone suggests.</li>
+      <li><strong>Paging</strong> hands out KV cache memory in small blocks as conversations grow, instead of reserving the maximum for each one.</li>
+      <li>Every decode step reads every user's KV cache, and batching can't share that. On a full H100 it is <strong>81% of what each step reads</strong>.</li>
+      <li>Training keeps about <strong>16 bytes per trained parameter</strong>. LoRA and QLoRA train only small adapters, which is what puts fine-tuning on one or two GPUs.</li>
+    </ul>
+
+    <h2 id="glossary">Glossary</h2>
+    <dl class="glossary">
+      <dt>FP32, BF16, FP8, 4-bit</dt><dd>Number formats using 4, 2, 1 and about half a byte per number.</dd>
+      <dt>Quantization</dt><dd>Storing weights in fewer bits by rounding them to a small set of values, plus a scale factor per group.</dd>
+      <dt>GB, GiB</dt><dd>10<sup>9</sup> bytes and 2<sup>30</sup> bytes. Memory sizes are in GiB; file sizes and bandwidth in GB.</dd>
+      <dt>Overhead</dt><dd>GPU memory that is neither weights nor KV cache: activations, CUDA graphs, the CUDA software and the driver.</dd>
+      <dt>Activations</dt><dd>Intermediate results of the step being computed.</dd>
+      <dt>CUDA graph</dt><dd>A recording of a step's GPU work that can be replayed in one go.</dd>
+      <dt>Maximum length (<code>--max-model-len</code>)</dt><dd>The longest conversation a vLLM server accepts. At least one of that length must fit, or vLLM won't start.</dd>
+      <dt>PagedAttention, block</dt><dd>vLLM's method of storing the KV cache in small fixed-size blocks handed out as conversations grow.</dd>
+      <dt>Prefix caching</dt><dd>Reusing the KV cache blocks of text that several conversations start with.</dd>
+      <dt>Preemption</dt><dd>Pausing a request and releasing its blocks when memory runs out; it resumes later.</dd>
+      <dt>Gradient</dt><dd>How each weight should change to reduce the error.</dd>
+      <dt>Optimizer state</dt><dd>Running averages the optimizer keeps per weight; Adam keeps two.</dd>
+      <dt>LoRA, adapter, rank</dt><dd>Training small extra matrices beside frozen weights; the rank sets their size.</dd>
+      <dt>QLoRA</dt><dd>LoRA with the frozen weights stored in 4-bit.</dd>
+      <dt>Gradient checkpointing</dt><dd>Keeping fewer activations during training and recomputing the rest.</dd>
+    </dl>
+
+    <h2 id="sources">Sources</h2>
+    <div class="sources">
+      <p><strong>Model facts</strong> (Hugging Face, read 2026-12-08):</p>
+      <ul>
+        <li>Qwen3-8B <a href="https://huggingface.co/Qwen/Qwen3-8B/raw/main/config.json">config.json</a> (<code>max_position_embeddings</code> 40,960; released in BF16) and <a href="https://huggingface.co/Qwen/Qwen3-8B">model card</a> (the 40,960 tokens split as 32,768 for outputs and 8,192 for prompts). Qwen3-0.6B and Qwen3-32B configs as in Lesson 0.2.</li>
+        <li>File sizes: <a href="https://huggingface.co/Qwen/Qwen3-8B">Qwen3-8B</a>, <a href="https://huggingface.co/Qwen/Qwen3-8B-FP8">Qwen3-8B-FP8</a>, <a href="https://huggingface.co/Qwen/Qwen3-8B-AWQ">Qwen3-8B-AWQ</a> (4-bit, groups of 128 with zero points), <a href="https://huggingface.co/Qwen/Qwen3-32B">Qwen3-32B</a>, <a href="https://huggingface.co/Qwen/Qwen3-32B-FP8">Qwen3-32B-FP8</a> and <a href="https://huggingface.co/Qwen/Qwen3-32B-AWQ">Qwen3-32B-AWQ</a>.</li>
+      </ul>
+      <p><strong>Software behaviour</strong> (source code, read 2026-12-08):</p>
+      <ul>
+        <li>vLLM 0.35.0: <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/cache.py">vllm/config/cache.py</a> (KV cache sized from memory left after warm-up; <code>gpu_memory_utilization</code> defaults to 1.0 in that mode and 0.92 otherwise; blocks of 64 tokens), <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/kv_cache_planning.py">kv_cache_planning.py</a> (the startup check for one maximum-length request), <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/v1/core/sched/scheduler.py">scheduler.py</a> (preemption), and <a href="https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/transformers_utils/model_arch_config_convertor.py">model_arch_config_convertor.py</a> (default maximum length from <code>max_position_embeddings</code>).</li>
+        <li>Hugging Face Transformers: <a href="https://github.com/huggingface/transformers/blob/main/src/transformers/quantizers/base.py">quantizers/base.py</a> (4-bit loading keeps the output layer in its original format) and <a href="https://github.com/huggingface/transformers/blob/main/src/transformers/integrations/bitsandbytes.py">integrations/bitsandbytes.py</a> (only linear layers are converted, so the input embedding table stays as it is).</li>
+        <li>vLLM documentation: <a href="https://docs.vllm.ai/en/latest/configuration/conserving_memory/">Conserving memory</a>.</li>
+      </ul>
+      <p><strong>Papers:</strong></p>
+      <ul>
+        <li>Kwon et al., <a href="https://arxiv.org/abs/2309.06180"><em>Efficient Memory Management for Large Language Model Serving with PagedAttention</em></a>, 2023 — PagedAttention and vLLM.</li>
+        <li>Kalamkar et al., <a href="https://arxiv.org/abs/1905.12322"><em>A Study of BFLOAT16 for Deep Learning Training</em></a>, 2019 — BF16.</li>
+        <li>Micikevicius et al., <a href="https://arxiv.org/abs/2209.05433"><em>FP8 Formats for Deep Learning</em></a>, 2022 — FP8.</li>
+        <li>Lin et al., <a href="https://arxiv.org/abs/2306.00978"><em>AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration</em></a>, 2023 — the 4-bit format of Qwen's release.</li>
+        <li>Micikevicius et al., <a href="https://arxiv.org/abs/1710.03740"><em>Mixed Precision Training</em></a>, 2017 — FP32 master weights.</li>
+        <li>Rajbhandari et al., <a href="https://arxiv.org/abs/1910.02054"><em>ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</em></a>, 2019 — the 16 bytes per parameter count.</li>
+        <li>Hu et al., <a href="https://arxiv.org/abs/2106.09685"><em>LoRA: Low-Rank Adaptation of Large Language Models</em></a>, 2021.</li>
+        <li>Dettmers et al., <a href="https://arxiv.org/abs/2305.14314"><em>QLoRA: Efficient Finetuning of Quantized LLMs</em></a>, 2023.</li>
+      </ul>
+    </div>
+
+    <div class="next">
+      <p class="label">Next lesson</p>
+      <p class="title"><a href="04-how-gpus-talk.html">0.4 How GPUs talk to each other</a></p>
+      <p>Splitting one model across several GPUs: what has to travel between them, and how fast the links are.</p>
+    </div>
+
+  </main>
+</div>
+</body>
+</html>

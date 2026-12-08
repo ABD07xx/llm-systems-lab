@@ -19,6 +19,7 @@
   --trap:     #b23a3a;
   --mem:      #2a78d6;
   --cmp:      #eb6834;
+  --attn:     #6250d6;
   --region-mem: rgba(42, 120, 214, 0.06);
   --region-cmp: rgba(235, 104, 52, 0.07);
 
@@ -46,6 +47,7 @@
     --trap:     #e57373;
     --mem:      #3987e5;
     --cmp:      #d95926;
+    --attn:     #9085e9;
     --region-mem: rgba(57, 135, 229, 0.08);
     --region-cmp: rgba(217, 89, 38, 0.09);
   }
@@ -65,6 +67,7 @@
   --trap:     #e57373;
   --mem:      #3987e5;
   --cmp:      #d95926;
+  --attn:     #9085e9;
   --region-mem: rgba(57, 135, 229, 0.08);
   --region-cmp: rgba(217, 89, 38, 0.09);
 }
@@ -461,6 +464,90 @@ figcaption { font-family: var(--font-ui); font-size: 0.85rem; color: var(--muted
 }
 .hbm span { display: block; color: var(--ink-2); }
 
+/* ---------- journey of a token (Lesson 0.2) ---------- */
+
+.journey-steps { list-style: none; margin: 6px 0 0; padding: 0; position: relative; }
+.journey-steps::before {
+  content: ""; position: absolute; left: 13px; top: 12px; bottom: 12px; width: 4px; border-radius: 2px;
+  background: var(--gold);
+}
+.journey-steps > li { position: relative; margin: 0; padding: 0 0 20px 46px; }
+.journey-steps > li:last-child { padding-bottom: 0; }
+.journey-steps > li::before {
+  content: ""; position: absolute; left: 5px; top: 3px; width: 20px; height: 20px; border-radius: 50%;
+  background: var(--surface); border: 3px solid var(--gold); box-sizing: border-box;
+}
+.journey-steps > li.j-layers::before { display: none; }
+.j-name { display: block; font-family: var(--font-ui); font-weight: 650; font-size: 0.98rem; line-height: 1.35; }
+.j-detail { display: block; font-family: var(--font-ui); font-size: 0.9rem; color: var(--ink-2); line-height: 1.5; margin-top: 2px; }
+.j-group {
+  border: 2px solid var(--mask); border-radius: 12px; padding: 12px 16px 14px;
+  background: color-mix(in srgb, var(--mask) 5%, var(--surface));
+}
+.j-repeat { font-family: var(--font-ui); font-weight: 700; font-size: 0.85rem; color: var(--link); margin: 0 0 10px; }
+.j-sub { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+.j-sub li { position: relative; margin: 0; }
+.j-sub li::before {
+  content: "+"; position: absolute; left: -60px; top: 0; width: 22px; height: 22px; border-radius: 50%;
+  display: grid; place-items: center; font-family: var(--font-ui); font-weight: 700; font-size: 0.95rem; line-height: 1;
+  background: var(--gold); color: var(--surface);
+}
+
+/* real tokens as chips; a leading space is shown as a visible mark */
+.toks { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.tok {
+  font-family: var(--font-code); font-size: 0.82rem; line-height: 1.3; white-space: pre;
+  padding: 2px 6px; border-radius: 5px;
+  background: color-mix(in srgb, var(--mem) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--mem) 30%, transparent);
+}
+.tok .sp { color: var(--muted); }
+
+/* parameter map rows */
+.prows { display: grid; gap: 12px; }
+.prow {
+  display: grid; grid-template-columns: 172px minmax(0, 1fr) 112px 56px 66px; gap: 12px; align-items: center;
+  font-family: var(--font-ui); font-size: 0.9rem;
+}
+.prow .track { height: 18px; }
+.prow-name { color: var(--ink); }
+.prow-val { font-weight: 650; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.prow-share, .prow-gb { color: var(--ink-2); text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.prow.is-empty .prow-val { grid-column: 3 / 6; text-align: left; font-weight: 400; color: var(--muted); }
+.prow.is-empty .prow-share, .prow.is-empty .prow-gb { display: none; }
+.prow-head { font-size: 0.8rem; color: var(--muted); }
+.prow-head span:nth-child(n + 3) { text-align: right; }
+
+/* split bar: one whole, two parts */
+.segbar { display: flex; gap: 2px; height: 28px; margin: 4px 0 10px; }
+.seg {
+  min-width: 0; border-radius: 4px; display: flex; align-items: center; padding: 0 8px; overflow: hidden;
+  transition: flex-basis 250ms ease;
+}
+.seg span { font-family: var(--font-ui); font-weight: 650; font-size: 0.8rem; color: #fff; white-space: nowrap; }
+.seg-weights { background: var(--cmp); }
+.seg-attn { background: var(--attn); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 20px; font-family: var(--font-ui); font-size: 0.85rem; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.key-swatch.attn { background: var(--attn); }
+
+@media (max-width: 640px) {
+  .prow {
+    grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 12px;
+    grid-template-areas: "name name name" "track track track" "val share gb";
+  }
+  .prow-name { grid-area: name; }
+  .prow .track { grid-area: track; }
+  .prow-val { grid-area: val; text-align: left; }
+  .prow-share { grid-area: share; }
+  .prow-gb { grid-area: gb; }
+  .prow.is-empty .prow-val { grid-area: val; grid-column: 1 / -1; }
+  .prow-head { display: none; }
+  .journey-steps > li { padding-left: 40px; }
+  .j-group { padding: 10px 12px 12px; }
+  .j-sub li::before { left: -50px; }
+}
+
 .figure-data { margin-top: 12px; }
 .figure-data summary {
   cursor: pointer; font-family: var(--font-ui); font-size: 0.85rem; color: var(--link);
@@ -588,4 +675,119 @@ figcaption { font-family: var(--font-ui); font-size: 0.85rem; color: var(--muted
   .topbar, .rail, .controls { display: none !important; }
   .layout { display: block; }
   body { background: #fff; }
+}
+
+/* Lists drawn as diagrams must not inherit the prose list indent. */
+.lesson .journey-steps, .lesson .j-sub, .lesson .hierarchy { padding-left: 0; }
+.prow.is-empty .track { visibility: hidden; }
+
+/* Written lessons read as links; unwritten ones are clearly marked. */
+.rail a { color: var(--ink); }
+.rail .planned { color: var(--muted); }
+.soon {
+  margin-left: auto; align-self: center; flex: none;
+  font-family: var(--font-ui); font-size: 0.72rem; font-weight: 500; line-height: 1.6;
+  color: var(--muted); border: 1px solid var(--rule); border-radius: 999px; padding: 0 8px;
+}
+.trace .lessons .soon { margin-left: 4px; }
+
+/* Segment labels inside the split bar keep 4.5:1 contrast in both themes. */
+.seg-weights span { color: #0d1512; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .seg-attn span { color: #0d1512; }
+}
+:root[data-theme="dark"] .seg-attn span { color: #0d1512; }
+
+/* ---------- memory bars (Lesson 0.3) ----------
+   Blue = weights (what Lesson 0.1 reads), magenta = KV cache, hatched = overhead.
+   Blue/magenta validated for colour-blind separation in both themes. */
+
+:root { --kv: #d55181; }
+
+.membar { display: flex; gap: 2px; height: 34px; margin: 6px 0 6px; }
+.membar > span { min-width: 0; border-radius: 4px; transition: flex-basis 250ms ease; }
+.mb-weights { background: var(--mem); }
+.mb-kv { background: var(--kv); }
+.mb-over, .key-swatch.over {
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--muted) 75%, transparent) 0 2px, transparent 2px 6px);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 70%, transparent);
+}
+.key-swatch.kv { background: var(--kv); }
+.mb-axis {
+  display: flex; justify-content: space-between;
+  font-family: var(--font-ui); font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.lesson .mb-key { list-style: none; padding: 0; }
+.mb-key {
+  margin: 16px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 22px;
+  font-family: var(--font-ui); font-size: 0.88rem; line-height: 1.45;
+}
+.lesson .mb-key li { margin: 0; }
+.mb-key li { display: grid; grid-template-columns: 12px minmax(0, 1fr); column-gap: 9px; }
+.mb-key .key-swatch { margin-top: 4px; }
+.mb-key .mb-name { font-weight: 650; color: var(--ink); }
+.mb-key .mb-num { font-weight: 650; font-variant-numeric: tabular-nums; }
+.mb-key .mb-note { grid-column: 2; display: block; color: var(--ink-2); }
+.mb-key.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+@media (max-width: 640px) {
+  .mb-key, .mb-key.two { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+}
+
+/* Code blocks: one panel, scroll sideways on narrow screens instead of spilling out. */
+.lesson pre {
+  margin: 20px 0 24px; padding: 14px 18px; overflow-x: auto;
+  background: color-mix(in srgb, var(--rule) 38%, var(--surface));
+  border: 1px solid var(--rule); border-radius: 8px;
+  line-height: 1.6;
+}
+.lesson pre code { background: none; padding: 0; border-radius: 0; font-size: 0.84rem; }
+
+/* A long slider label moves above the slider on phones. */
+@media (max-width: 640px) {
+  .slider-row.stack { flex-wrap: wrap; gap: 6px; }
+  .slider-row.stack input[type="range"] { flex-basis: 100%; order: 2; }
+  .slider-row.stack .slider-value { order: 1; text-align: left; }
+}
+
+/* ---------- GPUs talking (Lesson 0.4) ----------
+   Amber = time spent exchanging data; validated against the weights' blue in both themes.
+   Hatched = fixed waiting delay. */
+
+:root { --net: #b26f00; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --net: #c98500; } }
+:root[data-theme="dark"] { --net: #c98500; }
+
+.mb-net, .key-swatch.net { background: var(--net); }
+.mb-wait, .key-swatch.wait {
+  background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--muted) 75%, transparent) 0 2px, transparent 2px 6px);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 70%, transparent);
+}
+
+/* three ways to split a model */
+.split-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.split-col {
+  border: 1px solid var(--rule); border-radius: 10px; padding: 14px 14px 12px;
+  background: var(--surface); font-family: var(--font-ui);
+}
+.split-col h3 { margin: 0 0 2px !important; font-size: 1rem !important; }
+.split-col .split-sub { margin: 0 0 12px; font-size: 0.82rem; color: var(--ink-2); line-height: 1.4; }
+.gpu-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.gpu-box {
+  border: 1.5px solid var(--mask); border-radius: 7px; padding: 7px 8px 8px;
+  background: color-mix(in srgb, var(--mask) 5%, var(--surface));
+}
+.gpu-box b { display: block; font-size: 0.74rem; font-weight: 650; margin-bottom: 5px; color: var(--ink-2); }
+.stack { display: grid; gap: 3px; }
+.stack i { display: block; height: 5px; border-radius: 2px; background: var(--rule); }
+.stack i.on { background: var(--mem); }
+.stack.q1 i { background: linear-gradient(90deg, var(--mem) 0 25%, var(--rule) 25%); }
+.stack.q2 i { background: linear-gradient(90deg, var(--rule) 0 25%, var(--mem) 25% 50%, var(--rule) 50%); }
+.stack.q3 i { background: linear-gradient(90deg, var(--rule) 0 50%, var(--mem) 50% 75%, var(--rule) 75%); }
+.stack.q4 i { background: linear-gradient(90deg, var(--rule) 0 75%, var(--mem) 75%); }
+.split-talk { margin: 12px 0 0; padding-top: 10px; border-top: 1px solid var(--rule); font-size: 0.85rem; line-height: 1.45; }
+.split-talk strong { font-weight: 650; }
+
+@media (max-width: 760px) {
+  .split-grid { grid-template-columns: minmax(0, 1fr); }
 }

@@ -27,4 +27,11 @@ assets/                  shared styles, scripts and data for the interactive fig
 
 ## Status
 
-Early. Phase 0 is being written; lessons are added phase by phase. Licence to be decided.
+Phase 0 (Foundations) is written: four lessons, readable with no GPU at all.
+
+1. GPU anatomy
+2. Inside a transformer
+3. Memory math
+4. How GPUs talk to each other
+
+Later phases are added one at a time. Licence to be decided.
