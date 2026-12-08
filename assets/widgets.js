@@ -168,7 +168,7 @@
       attn: c.layers * attnPerLayer,
       mlp: c.layers * mlpPerLayer,
       out: c.tied ? 0 : table,
-      norms: c.layers * 2 * c.hidden + c.hidden,
+      norms: c.layers * (2 * c.hidden + 2 * c.headDim) + c.hidden,   // two per layer, Qwen3's query and key norms, the final norm
       attnPerLayer: attnPerLayer,
       mlpPerLayer: mlpPerLayer
     };

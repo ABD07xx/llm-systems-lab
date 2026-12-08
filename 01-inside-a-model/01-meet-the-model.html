@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Meet the model — LLM Systems Lab</title>
+<meta name="description" content="Lesson 1.1: load Qwen3-0.6B on your own computer and check it against what Phase 0 predicted on paper.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,100..900&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:ital,opsz,wght@0,8..60,200..900;1,8..60,200..900&display=swap">
+<link rel="stylesheet" href="../assets/lab.css">
+<script src="../assets/lab.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#content">Skip to the lesson</a>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="../index.html">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="currentColor"/><path d="M9 2v3M12 2v3M15 2v3M9 19v3M12 19v3M15 19v3M2 9h3M2 12h3M2 15h3M19 9h3M19 12h3M19 15h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      LLM Systems Lab
+    </a>
+    <span class="topbar-spacer"></span>
+    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-controls="rail">Contents</button>
+    <button type="button" data-theme-toggle>Dark mode</button>
+  </div>
+</header>
+
+<div class="layout">
+
+  <nav class="rail" id="rail" aria-label="Course contents">
+    <h2>Phase 1: Inside a model</h2>
+    <ol>
+      <li><a href="01-meet-the-model.html" aria-current="page"><span class="num">1.1</span>Meet the model</a></li>
+      <li><span class="planned"><span class="num">1.2</span>Read the residual stream<span class="soon">Planned</span></span></li>
+      <li><span class="planned"><span class="num">1.3</span>Prefill and decode by hand<span class="soon">Planned</span></span></li>
+      <li><span class="planned"><span class="num">1.4</span>The same on a real GPU<span class="soon">Planned</span></span></li>
+    </ol>
+    <h2>On this page</h2>
+    <ol data-spy>
+      <li><a href="#what-you-need"><span class="num">1</span>What you need</a></li>
+      <li><a href="#setup"><span class="num">2</span>Set up Python</a></li>
+      <li><a href="#script"><span class="num">3</span>The script, piece by piece</a></li>
+      <li><a href="#run"><span class="num">4</span>Run it</a></li>
+      <li><a href="#check"><span class="num">5</span>Prediction against measurement</a></li>
+      <li><a href="#gaps"><span class="num">6</span>Explaining the gaps</a></li>
+      <li><a href="#prompt"><span class="num">7</span>What the model actually reads</a></li>
+      <li><a href="#check-yourself"><span class="num">8</span>Check yourself</a></li>
+      <li><a href="#takeaways"><span class="num"></span>Key takeaways</a></li>
+      <li><a href="#glossary"><span class="num"></span>Glossary</a></li>
+      <li><a href="#sources"><span class="num"></span>Sources</a></li>
+    </ol>
+    <h2>Phase 0: Foundations</h2>
+    <ol>
+      <li><a href="../00-foundations/01-gpu-anatomy.html"><span class="num">0.1</span>GPU anatomy</a></li>
+      <li><a href="../00-foundations/02-inside-a-transformer.html"><span class="num">0.2</span>Inside a transformer</a></li>
+      <li><a href="../00-foundations/03-memory-math.html"><span class="num">0.3</span>Memory math</a></li>
+      <li><a href="../00-foundations/04-how-gpus-talk.html"><span class="num">0.4</span>How GPUs talk to each other</a></li>
+    </ol>
+  </nav>
+
+  <main id="content" class="lesson">
+
+    <p class="crumbs"><a href="../index.html">Course</a> / Phase 1: Inside a model / Lesson 1.1</p>
+    <h1>Meet the model</h1>
+    <p class="lead">Load Qwen3-0.6B on your own computer, and check it against everything Phase 0 predicted on paper.</p>
+    <dl class="meta">
+      <div><dt>Reading time</dt><dd>about 25 minutes, plus a few minutes to run</dd></div>
+      <div><dt>You need</dt><dd><a href="../00-foundations/02-inside-a-transformer.html">Lesson 0.2</a> and <a href="../00-foundations/03-memory-math.html">Lesson 0.3</a></dd></div>
+      <div><dt>Runs on</dt><dd>any laptop or desktop; outputs shown are from an Apple M5 with 16 GB</dd></div>
+    </dl>
+
+    <p>Phase 0 described a model entirely on paper: how text becomes tokens, where 596 million parameters sit, how many bytes they take. This is the first lesson with code. You will download a real model, open it up, and check those numbers one by one. Most will match exactly. The two that don't are more interesting, because explaining them teaches you something the paper version left out.</p>
+
+    <p>Every Phase 1 lesson works the same way, following the course's four steps: the <strong>prediction</strong> from Phase 0 comes first, then the <strong>run</strong>, then the <strong>comparison</strong>. The output of every run is saved in the repository, so you can compare yours with it.</p>
+
+    <!-- ============================================================ 1 -->
+    <h2 id="what-you-need"><span class="pad">1</span>What you need</h2>
+
+    <ul>
+      <li><strong>Any recent laptop or desktop</strong> with at least 8 GB of memory and about 3 GB of disk space to spare. The model is small enough to run without a dedicated GPU.</li>
+      <li><strong>An internet connection</strong> for the first run, which downloads the model (1.5 GB) once.</li>
+      <li><strong>A terminal</strong>, and <code>git</code> to copy the course repository.</li>
+    </ul>
+
+    <p>The script uses the fastest processor it can find, in this order:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Your computer</th><th>What runs the model</th><th>PyTorch calls it</th></tr></thead>
+        <tbody>
+          <tr><td>Has an NVIDIA GPU</td><td>The GPU</td><td><code>cuda</code></td></tr>
+          <tr class="highlight"><td>A Mac with Apple silicon (M1 or later)</td><td>The chip's built-in GPU</td><td><code>mps</code></td></tr>
+          <tr><td>Anything else</td><td>The CPU: slower, but it works</td><td><code>cpu</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <aside class="callout key">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L2.8 7.8l5-.7z" fill="currentColor"/></svg>Why a Mac can do this</p>
+      <p>An Apple-silicon Mac has no separate graphics card: the CPU and GPU share one pool of memory, called <span class="term" title="Memory shared by the CPU and GPU on one chip, as on Apple-silicon Macs. There is no separate GPU memory to copy into.">unified memory</span>. The model's weights sit in that memory and the built-in GPU reads them directly. Everything from Lesson 0.1 still applies: decode speed is set by how fast the weights can be read.</p>
+    </aside>
+
+    <!-- ============================================================ 2 -->
+    <h2 id="setup"><span class="pad">2</span>Set up Python</h2>
+
+    <p>The course uses <span class="term" title="A fast tool that installs Python itself, creates a private environment for a project, and installs exact package versions from a lock file.">uv</span> to manage Python. One tool does three jobs: it installs the right version of Python, creates a private folder of packages for this project (a <strong>virtual environment</strong>), and installs the exact package versions the course was tested with.</p>
+
+<pre><code># 1. Install uv (macOS and Linux; see its documentation for Windows)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. Copy the course and step into it
+git clone https://github.com/ABD07xx/llm-systems-lab.git
+cd llm-systems-lab
+
+# 3. Install Python 3.12, PyTorch and Transformers, exactly as tested
+uv sync</code></pre>
+
+    <p>Three files in the repository make <code>uv sync</code> repeatable:</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>File</th><th>What it says</th></tr></thead>
+        <tbody>
+          <tr><td><code>.python-version</code></td><td>Use Python 3.12.</td></tr>
+          <tr><td><code>pyproject.toml</code></td><td>The packages the course needs: PyTorch 2.15.0 and Transformers 5.24.1.</td></tr>
+          <tr><td><code>uv.lock</code></td><td>The exact version of every package those two depend on, so every reader installs identical software.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>uv puts everything in a <code>.venv</code> folder inside the project. Nothing touches the rest of your computer, and deleting that folder removes it all. The two packages that matter:</p>
+    <ul>
+      <li><strong><span class="term" title="The library that does the actual math on tensors, on a CPU or GPU. Almost every open model runs on it.">PyTorch</span></strong> does the math: it stores tensors (Lesson 0.2's vectors and matrices) and multiplies them on the CPU or GPU.</li>
+      <li><strong><span class="term" title="Hugging Face's library of model definitions. It knows how to build Qwen3 and thousands of other models and load their weights.">Transformers</span></strong>, from Hugging Face, knows how to build Qwen3 layer by layer and fill it with the downloaded weights.</li>
+    </ul>
+
+    <!-- ============================================================ 3 -->
+    <h2 id="script"><span class="pad">3</span>The script, piece by piece</h2>
+
+    <p>The whole lesson is one file, <a href="https://github.com/ABD07xx/llm-systems-lab/blob/main/01-inside-a-model/code/meet_the_model.py"><code>01-inside-a-model/code/meet_the_model.py</code></a>, about 130 lines with comments. Read it alongside this section; here are the parts that matter.</p>
+
+    <h3>Pin the exact model</h3>
+<pre><code>MODEL = "Qwen/Qwen3-0.6B"
+REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"</code></pre>
+    <p>A model on Hugging Face is a folder of files with a history, like a code repository. The <span class="term" title="An exact version of a model repository, named by a long ID. Asking for it always gives the same files.">revision</span> names one exact version of those files, so everyone who runs the script gets the same bytes, even if Qwen updates the model later.</p>
+
+    <h3>Look inside the file before loading it</h3>
+<pre><code>with open(path, "rb") as f:
+    header_length = struct.unpack("&lt;Q", f.read(8))[0]
+    header = json.loads(f.read(header_length))</code></pre>
+    <p>The weights come in a <span class="term" title="A simple file format for model weights: an 8-byte length, a JSON header listing every tensor, then the raw numbers.">safetensors</span> file. Its layout is simple: the first 8 bytes give the length of a header, the header is plain JSON listing every tensor's name, number format and shape, and the raw numbers follow. Reading just the header tells you what is in a 1.5 GB file without loading any of it.</p>
+
+    <h3>Tokenize, then load the model in BF16</h3>
+<pre><code>tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+ids = tokenizer("The cat sat")["input_ids"]
+
+model = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, dtype=torch.bfloat16)
+model = model.to(device)</code></pre>
+    <p><code>dtype=torch.bfloat16</code> keeps the weights in BF16, 2 bytes each, the format Lesson 0.3's arithmetic assumed. <code>.to(device)</code> moves them onto the GPU.</p>
+
+    <h3>Count the parameters by part</h3>
+<pre><code>for name, p in model.named_parameters():
+    if "embed_tokens" in name:  parts["embedding table"] += p.numel()
+    elif "mlp" in name:         parts["MLP"] += p.numel()
+    ...</code></pre>
+    <p>Every weight tensor has a name like <code>model.layers.0.mlp.down_proj.weight</code>: layer 0, its MLP, the down matrix from Lesson 0.2. Sorting the names into parts gives the same breakdown as Lesson 0.2's parameter map, counted from the real model instead of from <code>config.json</code>.</p>
+
+    <h3>Ask a question, the repeatable way</h3>
+<pre><code>prompt = tokenizer.apply_chat_template(messages, tokenize=False,
+                                       add_generation_prompt=True, enable_thinking=False)
+output = model.generate(**inputs, max_new_tokens=40, do_sample=False)</code></pre>
+    <p>Section 7 explains both settings. In short: <code>enable_thinking=False</code> asks for an answer without the model's visible reasoning first, and <code>do_sample=False</code> is <span class="term" title="Always choosing the single most likely next token, so the same prompt always gives the same reply.">greedy decoding</span>, so your reply should match the one printed here.</p>
+
+    <!-- ============================================================ 4 -->
+    <h2 id="run"><span class="pad">4</span>Run it</h2>
+
+    <p>From the repository folder:</p>
+<pre><code>uv run python 01-inside-a-model/code/meet_the_model.py</code></pre>
+
+    <p>The first run downloads the model, about a minute on a fast connection; later runs start in seconds. On a Mac you may also see a harmless warning line from PyTorch about "redirects". This is the output on an Apple M5, saved in <a href="https://github.com/ABD07xx/llm-systems-lab/blob/main/01-inside-a-model/runs/meet_the_model.apple-m5.txt"><code>runs/meet_the_model.apple-m5.txt</code></a>:</p>
+
+<pre><code>== Setup
+Python 3.12.15, PyTorch 2.15.0, Transformers 5.24.1
+Device: mps
+
+== 1. The file on disk
+Tensors in the file:   311, all stored as BF16
+Numbers in the file:   751,632,384
+  model.embed_tokens.weight    shape [151936, 1024]
+  lm_head.weight               shape [151936, 1024]
+
+== 2. Tokens (Lesson 0.2, Section 1)
+Vocabulary size:       151,669
+"The cat sat" ->       [785, 8251, 7578]  ['The', ' cat', ' sat']
+
+== 3. The model in memory
+Input and output tables are one shared tensor: True
+  embedding table    155,582,464
+  attention          176,160,768
+  MLP                264,241,152
+  norms                   65,536
+  total              596,049,920
+Bytes of weights:      1,192,099,840  (torch.bfloat16)
+Device memory in use:  1,199,702,528
+
+== 4. A first reply
+What the model actually reads:
+&lt;|im_start|&gt;user
+In one sentence, what is a GPU?&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+&lt;think&gt;
+
+&lt;/think&gt;
+
+
+Prompt tokens: 21, new tokens: 16
+Reply: A GPU is a parallel processor used to accelerate computer graphics and scientific computations.</code></pre>
+
+    <p>On an NVIDIA GPU or a CPU, the device line changes and the memory line may differ slightly. Every other number should be identical. The reply should match too; on very different hardware, rounding differences can occasionally change a word.</p>
+
+    <!-- ============================================================ 5 -->
+    <h2 id="check"><span class="pad">5</span>Prediction against measurement</h2>
+
+    <div class="table-wrap wide">
+      <table>
+        <thead><tr><th>Quantity</th><th>Predicted on paper</th><th>Measured</th><th>Verdict</th></tr></thead>
+        <tbody>
+          <tr><td>"The cat sat" as token IDs</td><td>785, 8251, 7578 (<a href="../00-foundations/02-inside-a-transformer.html#tokens">0.2</a>)</td><td>785, 8251, 7578</td><td>Exact</td></tr>
+          <tr><td>Tokens in the vocabulary</td><td>151,669 (<a href="../00-foundations/02-inside-a-transformer.html#tokens">0.2</a>)</td><td>151,669</td><td>Exact</td></tr>
+          <tr><td>Input and output tables shared</td><td>Yes, "tied" (<a href="../00-foundations/02-inside-a-transformer.html#parameters">0.2</a>)</td><td>One shared tensor</td><td>Exact</td></tr>
+          <tr><td>Embedding, attention, MLP</td><td>155,582,464 / 176,160,768 / 264,241,152 (<a href="../00-foundations/02-inside-a-transformer.html#parameters">0.2</a>)</td><td>Same three numbers</td><td>Exact</td></tr>
+          <tr class="highlight"><td>Total parameters</td><td>596,042,752 (<a href="../00-foundations/02-inside-a-transformer.html#parameters">0.2</a>'s formula)</td><td>596,049,920</td><td>7,168 more</td></tr>
+          <tr><td>Bytes of weights in memory</td><td>1.19 GB (<a href="../00-foundations/03-memory-math.html#weights">0.3</a>)</td><td>1,192,099,840</td><td>Exact</td></tr>
+          <tr class="highlight"><td>Size of the downloaded file</td><td>The same 1.19 GB, you would think</td><td>1,503,300,328 bytes</td><td>0.31 GB more</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>The arithmetic of Phase 0 holds up: every count of matrices is exact to the last parameter. Two numbers are off, and the next section explains both.</p>
+
+    <!-- ============================================================ 6 -->
+    <h2 id="gaps"><span class="pad">6</span>Explaining the gaps</h2>
+
+    <h3>The file is bigger than the model</h3>
+    <p>The file holds 751,632,384 numbers, but the model has 596,049,920 parameters. The difference is 155,582,464: exactly one vocabulary table. The header shows why. It lists both <code>model.embed_tokens.weight</code> and <code>lm_head.weight</code>, each 151,936 × 1,024. Qwen3-0.6B uses one shared table for input and output (Lesson 0.2), but the file stores it under both names. When Transformers loads the model it keeps only one copy, which is why the loaded model reports a single shared tensor and 1.19 GB of weights.</p>
+
+<pre><code>numbers in file  − parameters  = 751,632,384 − 596,049,920 = 155,582,464
+one table        = 151,936 × 1,024                         = 155,582,464
+extra bytes      = 155,582,464 × 2 bytes                    = 0.31 GB</code></pre>
+
+    <aside class="callout example">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="10" cy="10" r="2.5" fill="currentColor"/></svg>Everyday example: a shared photo, saved twice</p>
+      <p>Put the same photo in two albums and back them both up: the backup holds two copies. Open the albums on your phone and it shows one photo in two places. The file on disk is the backup; the loaded model is the phone.</p>
+    </aside>
+
+    <h3>7,168 parameters Lesson 0.2 missed</h3>
+    <p>Lesson 0.2's formula counted two norms per layer. The real Qwen3 has two more inside attention: <code>q_norm</code> and <code>k_norm</code> rescale each head's query and key (128 numbers each) before they are compared. That is 28 layers × 2 × 128 = <strong>7,168</strong> parameters, exactly the gap. They are 0.001% of the model, too small to change any Phase 0 result, but they are real, and reading the model's own list of tensors is how you find things like this. (Lesson 0.2's count has been corrected to include them.)</p>
+
+    <h3>Memory in use: a little more than the weights</h3>
+    <p>The GPU holds 1,199,702,528 bytes, 7.6 MB more than the weights. PyTorch rounds each block of memory up when it reserves it, and the model keeps a few small working tables. This is a first glimpse of Lesson 0.3's <a href="../00-foundations/03-memory-math.html#sharing">overhead</a>; Lesson 1.3 watches the KV cache add to it.</p>
+
+    <!-- ============================================================ 7 -->
+    <h2 id="prompt"><span class="pad">7</span>What the model actually reads</h2>
+
+    <p>You typed one question. The model read something longer: a <span class="term" title="The fixed text pattern a chat model was trained on, wrapping each message with special tokens that mark who is speaking.">chat template</span> wrapped it in <span class="term" title="Tokens with a structural meaning, such as the start or end of a message, rather than ordinary text.">special tokens</span> that mark who is speaking:</p>
+    <ul>
+      <li><code>&lt;|im_start|&gt;user</code> … <code>&lt;|im_end|&gt;</code> surrounds your message.</li>
+      <li><code>&lt;|im_start|&gt;assistant</code> tells the model it is now its turn. Everything it generates is a continuation of this text, one token at a time (Lesson 0.2, Section 7).</li>
+      <li><code>&lt;think&gt;</code> … <code>&lt;/think&gt;</code> is where Qwen3 writes its reasoning before answering. By default it reasons first. Setting <code>enable_thinking=False</code> inserts an empty think block, so the model goes straight to the answer.</li>
+    </ul>
+    <p>That is why 21 tokens went in for a 7-word question. The template is part of the model's training: the same model behaves differently without it.</p>
+
+    <aside class="callout trap">
+      <p class="callout-title"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5l8 14.5H2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M10 8v4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="10" cy="14.6" r="1.1" fill="currentColor"/></svg>Greedy is for repeatable demos, not everyday use</p>
+      <p>The model's own settings sample with a temperature of 0.6 (Lesson 0.2's temperature section), so a normal run gives a different reply each time. This lesson turns that off to make the output reproducible. Qwen advises against greedy decoding when thinking is on, because long greedy reasoning can repeat itself endlessly. For everyday use with thinking off, Qwen suggests temperature 0.7, top-p 0.8 and top-k 20.</p>
+    </aside>
+
+    <!-- ============================================================ 8 -->
+    <h2 id="check-yourself"><span class="pad">8</span>Check yourself</h2>
+
+    <p>Predict first, then open the answer.</p>
+
+    <div class="question">
+      <p><strong>Q1.</strong> Qwen3-8B does <em>not</em> share its input and output tables. Would its file be bigger than its weights in memory, like Qwen3-0.6B's?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>No. Its two tables are genuinely different, so storing both is not a duplicate. Its BF16 files hold 16.4 GB, the same as its weights in memory (Lesson 0.3's table of real files).</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q2.</strong> How many of the extra <code>q_norm</code> and <code>k_norm</code> parameters does Qwen3-8B have (36 layers, head size 128)?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>36 × 2 × 128 = <strong>9,216</strong>, out of 8.19 billion.</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q3.</strong> You load the model with <code>dtype=torch.float32</code> instead of BF16. What does "Bytes of weights" become?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>Twice as much: 596,049,920 × 4 bytes = <strong>2,384,199,680</strong> bytes, about 2.4 GB. Decode would also get slower, because every token reads twice as many bytes (Lesson 0.1).</p>
+      </div></details>
+    </div>
+
+    <div class="question">
+      <p><strong>Q4.</strong> Why does the script pin a <code>REVISION</code> instead of always using the newest files?</p>
+      <details><summary>Show the answer</summary><div class="answer">
+        <p>So that every reader, now or in a year, downloads exactly the bytes these outputs came from. If Qwen updated its files, an unpinned script could quietly give different numbers.</p>
+      </div></details>
+    </div>
+
+    <!-- ============================================================ wrap-up -->
+    <h2 id="takeaways">Key takeaways</h2>
+    <ul class="takeaways">
+      <li><code>uv sync</code> gives every reader the same Python, PyTorch and Transformers, and a pinned revision gives them the same model files.</li>
+      <li>A safetensors file is a JSON header plus raw numbers; reading the header shows what is inside without loading it.</li>
+      <li>Phase 0's arithmetic is exact: token IDs, tables, attention and MLP sizes and the 1.19 GB of BF16 weights all match.</li>
+      <li>The file is 0.31 GB bigger than the model because the shared table is stored twice; the loaded model keeps one copy.</li>
+      <li>Qwen3 has two small norms per layer that Lesson 0.2's formula missed: 7,168 parameters in Qwen3-0.6B.</li>
+      <li>A chat model reads its question wrapped in a template of special tokens, and Qwen3 reasons in a think block unless told not to.</li>
+    </ul>
+
+    <h2 id="glossary">Glossary</h2>
+    <dl class="glossary">
+      <dt>uv, virtual environment, lock file</dt><dd>The tool that installs Python and packages; the private folder of packages it creates; the file that pins every package's exact version.</dd>
+      <dt>PyTorch, Transformers</dt><dd>The math library that runs models; Hugging Face's library that builds models and loads their weights.</dd>
+      <dt>CUDA, MPS</dt><dd>What PyTorch calls an NVIDIA GPU and an Apple-silicon GPU.</dd>
+      <dt>Unified memory</dt><dd>One pool of memory shared by the CPU and GPU on one chip.</dd>
+      <dt>Revision</dt><dd>An exact version of a model's files.</dd>
+      <dt>safetensors</dt><dd>A weight file format: a JSON header followed by raw numbers.</dd>
+      <dt>Chat template, special token</dt><dd>The text pattern that wraps each message; the tokens that mark its structure.</dd>
+      <dt>Thinking mode</dt><dd>Qwen3 writing its reasoning in a think block before answering.</dd>
+      <dt>Greedy decoding</dt><dd>Always taking the most likely next token.</dd>
+    </dl>
+
+    <h2 id="sources">Sources</h2>
+    <div class="sources">
+      <ul>
+        <li>Qwen3-0.6B at revision <a href="https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca"><code>c1899de</code></a>, and its <a href="https://huggingface.co/Qwen/Qwen3-0.6B">model card</a> (thinking on by default; <code>enable_thinking=False</code>; no greedy decoding in thinking mode; suggested sampling settings). Read 2026-12-08.</li>
+        <li><a href="https://docs.astral.sh/uv/getting-started/installation/">uv installation guide</a>.</li>
+        <li><a href="https://huggingface.co/docs/safetensors/index">safetensors documentation</a> (the file layout).</li>
+        <li><a href="https://huggingface.co/docs/transformers/main/en/chat_templating">Transformers: chat templates</a>.</li>
+      </ul>
+    </div>
+
+    <div class="next">
+      <p class="label">Next lesson (planned)</p>
+      <p class="title">1.2 Read the residual stream</p>
+      <p>Capture the stream after every layer, and watch the model's guess for the next token take shape as it goes deeper.</p>
+    </div>
+
+  </main>
+</div>
+</body>
+</html>

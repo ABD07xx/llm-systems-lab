@@ -23,7 +23,9 @@ Nothing needs installing or building. The pages work offline; with an internet c
 ```
 index.html               course home and roadmap
 assets/                  shared styles, scripts and data for the interactive figures
-00-foundations/          Phase 0 lessons (later phases add their own folders, with code)
+00-foundations/          Phase 0 lessons: theory, no code
+01-inside-a-model/       Phase 1 lessons, with code/ (scripts) and runs/ (saved outputs)
+pyproject.toml, uv.lock  the exact Python packages the scripts use (install with `uv sync`)
 ```
 
 ## Status
@@ -35,4 +37,4 @@ Phase 0 (Foundations) is written: four lessons, readable with no GPU at all.
 3. Memory math
 4. How GPUs talk to each other
 
-Later phases are added one at a time. Licence to be decided.
+Phase 1 (Inside a model) is in progress, starting with 1.1 Meet the model. Later phases are added one at a time. Licence to be decided.

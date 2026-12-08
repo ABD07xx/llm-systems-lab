@@ -69,7 +69,7 @@
   <section aria-labelledby="roadmap">
     <h2 id="roadmap">The roadmap</h2>
     <ol class="trace">
-      <li class="is-current">
+      <li>
         <span class="node">0</span>
         <h3>Foundations <span class="status">All 4 lessons written</span></h3>
         <p>GPU anatomy, transformer anatomy, memory math and how GPUs talk to each other — all on paper, no GPU needed. By the end you can estimate the fastest any model can run on any GPU, explain why batching works, size a KV cache, and decide how to split a model across GPUs.</p>
@@ -80,10 +80,16 @@
           <li><span class="num">0.4</span><a href="00-foundations/04-how-gpus-talk.html">How GPUs talk to each other</a></li>
         </ul>
       </li>
-      <li>
+      <li class="is-current">
         <span class="node">1</span>
-        <h3>Inside a model <span class="status">Planned</span></h3>
+        <h3>Inside a model <span class="status">In progress: 1 of 4 lessons written</span></h3>
         <p>Load a model, pull out its internal signals, and watch prefill, decode and the KV cache happen. Rehearsed on a laptop, then run on one GPU.</p>
+        <ul class="lessons">
+          <li><span class="num">1.1</span><a href="01-inside-a-model/01-meet-the-model.html">Meet the model</a></li>
+          <li><span class="num">1.2</span><span class="planned">Read the residual stream</span><span class="soon">Planned</span></li>
+          <li><span class="num">1.3</span><span class="planned">Prefill and decode by hand</span><span class="soon">Planned</span></li>
+          <li><span class="num">1.4</span><span class="planned">The same on a real GPU</span><span class="soon">Planned</span></li>
+        </ul>
       </li>
       <li>
         <span class="node">2</span>

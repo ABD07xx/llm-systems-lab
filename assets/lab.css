@@ -791,3 +791,6 @@ figcaption { font-family: var(--font-ui); font-size: 0.85rem; color: var(--muted
 @media (max-width: 760px) {
   .split-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Code shows the exact characters typed: no ligatures (<| would otherwise become an arrow). */
+code, kbd, pre { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }

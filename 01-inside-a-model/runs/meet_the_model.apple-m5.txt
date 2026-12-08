@@ -1,0 +1,37 @@
+
+== Setup
+Python 3.12.15, PyTorch 2.15.0, Transformers 5.24.1
+Device: mps
+
+== 1. The file on disk
+Tensors in the file:   311, all stored as BF16
+Numbers in the file:   751,632,384
+  model.embed_tokens.weight    shape [151936, 1024]
+  lm_head.weight               shape [151936, 1024]
+
+== 2. Tokens (Lesson 0.2, Section 1)
+Vocabulary size:       151,669
+"The cat sat" ->       [785, 8251, 7578]  ['The', ' cat', ' sat']
+
+== 3. The model in memory
+Input and output tables are one shared tensor: True
+  embedding table    155,582,464
+  attention          176,160,768
+  MLP                264,241,152
+  norms                   65,536
+  total              596,049,920
+Bytes of weights:      1,192,099,840  (torch.bfloat16)
+Device memory in use:  1,199,702,528
+
+== 4. A first reply
+What the model actually reads:
+<|im_start|>user
+In one sentence, what is a GPU?<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+
+Prompt tokens: 21, new tokens: 16
+Reply: A GPU is a parallel processor used to accelerate computer graphics and scientific computations.
